@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.db.schemas import (
     ApproveMatchRequest,
     IgnoreTaskRequest,
@@ -450,6 +450,7 @@ def _serialize_task(
         "media_id": media_id_val,
         "status": getattr(task, "status", None),
         "error": track_data.get("error") if isinstance(track_data, dict) else None,
+        "integrity_warning": track_data.get("integrity_warning") if isinstance(track_data, dict) else None,
         "detected_metadata": detected,
         "proposed_metadata": detected,
         "current_metadata": current_metadata if current_metadata is not None else _read_current_metadata(task),
@@ -586,7 +587,7 @@ def _build_track_from_metadata(file_path: Path, metadata: dict[str, Any]):
         if len(date_value) >= 4 and date_value[:4].isdigit():
             release_year = int(date_value[:4])
 
-    from core.db.echo_sync_track import EchosyncMedia
+    from core.models import EchosyncMedia
 
     media_item = EchosyncMedia(
         file_path=str(file_path),
@@ -1327,7 +1328,7 @@ def approve_review_queue_item(
             def _background_approval_task():
                 working_db = get_working_database()
                 try:
-                    from core.db.echo_sync_track import EchosyncTrack
+                    from core.models import EchosyncTrack
 
                     # 1. Resolve task details in fresh working DB session
                     file_path_str = None
@@ -1472,6 +1473,25 @@ def approve_review_queue_item(
                     except Exception as e:
                         logger.error(f"Unexpected error during tag verification for {file_path_obj}: {e}")
                         raise RuntimeError(f"Failed to verify written tags on disk: {e}") from e
+
+                    # Persist authoritative user override in working.db so rescans honor manual edits
+                    if staged_track.fingerprint and staged_track.title and staged_track.artist_name:
+                        try:
+                            dur_s = int(round(float(staged_track.duration_ms) / 1000.0)) if staged_track.duration_ms else 0
+                            working_db.upsert_user_override(
+                                chromaprint=staged_track.fingerprint,
+                                duration_seconds=dur_s,
+                                title=staged_track.title,
+                                artist=staged_track.artist_name,
+                                album=staged_track.album_title or None,
+                                edition=staged_track.edition or None,
+                                musicbrainz_id=staged_track.musicbrainz_id or None,
+                                mb_release_id=staged_track.mb_release_id or None,
+                                isrc=staged_track.isrc or None,
+                                source="manual_review",
+                            )
+                        except Exception as ov_err:
+                            logger.debug("Failed to persist user_override_cache for %s: %s", file_path_obj.name, ov_err)
 
                     # 3. Calculate target relocation path using build_destination_path
                     from core.path_formatter import build_disambiguated_destination_path

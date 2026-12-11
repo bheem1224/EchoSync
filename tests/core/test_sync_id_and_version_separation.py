@@ -1,5 +1,5 @@
 from core.database.repositories.track_repo import TrackRepository, bulk_upsert_tracks
-from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+from core.models import EchosyncMedia, EchosyncTrack
 from core.matching_engine.track_parser import normalize_track_dto
 from database.music_database import Base, LocalMedia, Track, get_database
 

@@ -6,7 +6,7 @@ import pytest
 
 from core.database.models.working import DownloadIntent, DownloadQueue, DownloadStatus
 from core.database.repositories.download_repo import DownloadRepository
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.event_bus import event_bus
 from services.download_manager import DownloadManager
 

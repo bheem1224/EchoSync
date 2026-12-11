@@ -1,4 +1,4 @@
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.matching_engine.matching_engine import (
     WeightedMatchingEngine,
     get_version_family,
@@ -706,7 +706,7 @@ def test_unicode_cross_artist_splitting():
 def test_ingestion_remixer_extraction_to_junction(tmp_path):
     """Verify ingestion pipeline extracts remixer entities and attaches role='remixer' to track_artists."""
     from core.database.repositories.track_repo import TrackRepository
-    from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+    from core.models import EchosyncMedia, EchosyncTrack
     from database.music_database import Artist, Base, MusicDatabase, Track, TrackArtist
 
     db_file = tmp_path / "test_remixer_junction.db"
@@ -758,7 +758,7 @@ def test_unidentifiable_file_ejection_and_cascade_purge(tmp_path, monkeypatch):
     import echosync_core
 
     from core.database.repositories.track_repo import TrackRepository
-    from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+    from core.models import EchosyncMedia, EchosyncTrack
     from core.settings import config_manager
     from database.music_database import (
         Base,
@@ -1114,7 +1114,7 @@ def test_seeb_remix_filepath_edition_detection(tmp_path, monkeypatch):
     """Verify that candidate edition is detected from filepath when Track.edition is NULL."""
     import re
 
-    from core.db.echo_sync_track import EchosyncTrack
+    from core.models import EchosyncTrack
     from core.matching_engine.matching_engine import WeightedMatchingEngine
     from database.music_database import (
         Album,

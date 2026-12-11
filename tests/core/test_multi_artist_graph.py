@@ -3,7 +3,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from core.database.repositories.track_repo import TrackRepository
-from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+from core.models import EchosyncMedia, EchosyncTrack
 from database.music_database import Artist, Base, Track, TrackArtist
 from services.playlists_api import get_library_candidates
 

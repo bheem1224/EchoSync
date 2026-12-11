@@ -7,10 +7,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from core.db.echo_sync_track import EchosyncTrack, EchosyncMedia, classify_version_type
+from core.models import EchosyncTrack, EchosyncMedia, classify_version_type
 from core.models.entities import _coerce_duration_ms
 
-ResolutionMethod = Literal["local_cache", "acoustid", "isrc", "text_waterfall", "embedded_mbid"]
+ResolutionMethod = Literal["user_override", "local_cache", "acoustid", "isrc", "text_waterfall", "embedded_mbid"]
 
 
 @dataclass

@@ -6,7 +6,7 @@ from typing import Any
 from rapidfuzz import fuzz
 
 from core.caching.plugin_cache import get_cache, plugin_cache
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.matching_engine.text_utils import normalize_artist, normalize_title
 from core.matching_engine.track_parser import TrackParser
 from core.nexus_framework.plugin_SDK import (

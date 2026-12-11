@@ -1,6 +1,6 @@
 from unittest.mock import patch
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from plugins.EchoSync.musicbrainz.client import MusicBrainzClient
 
 

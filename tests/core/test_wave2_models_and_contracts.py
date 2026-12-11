@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from core.db import echo_sync_track as legacy_module
+import core.models as models_module
 from core.matching_engine.track_parser import normalize_track_dto
 from core.models import (
     DISTINCT_VERSION_TYPES,
@@ -47,17 +47,17 @@ def test_domain_dtos_are_frozen_and_reexported():
         with pytest.raises(FrozenInstanceError):
             setattr(obj, attr, val)
 
-    # Canonical re-exports from core.db.echo_sync_track preserve identity
-    assert legacy_module.ArtistCredit is ArtistCredit
-    assert legacy_module.EchosyncArtist is EchosyncArtist
-    assert legacy_module.EchosyncAlbum is EchosyncAlbum
-    assert legacy_module.EchosyncMedia is EchosyncMedia
-    assert legacy_module.EchosyncTrack is EchosyncTrack
-    assert legacy_module.SUBSTITUTABLE_VERSION_TYPES is SUBSTITUTABLE_VERSION_TYPES
-    assert legacy_module.DISTINCT_VERSION_TYPES is DISTINCT_VERSION_TYPES
-    assert legacy_module.DownloadStatus is DownloadStatus
-    assert legacy_module.QualityTag is QualityTag
-    assert legacy_module.classify_version_type is classify_version_type
+    # Canonical exports from core.models preserve identity
+    assert models_module.ArtistCredit is ArtistCredit
+    assert models_module.EchosyncArtist is EchosyncArtist
+    assert models_module.EchosyncAlbum is EchosyncAlbum
+    assert models_module.EchosyncMedia is EchosyncMedia
+    assert models_module.EchosyncTrack is EchosyncTrack
+    assert models_module.SUBSTITUTABLE_VERSION_TYPES is SUBSTITUTABLE_VERSION_TYPES
+    assert models_module.DISTINCT_VERSION_TYPES is DISTINCT_VERSION_TYPES
+    assert models_module.DownloadStatus is DownloadStatus
+    assert models_module.QualityTag is QualityTag
+    assert models_module.classify_version_type is classify_version_type
 
 
 def test_echosync_track_init_has_zero_side_effects_and_no_hook_execution(monkeypatch):

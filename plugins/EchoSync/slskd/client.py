@@ -1,17 +1,19 @@
 import asyncio
 import re
 import time
+import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.nexus_framework.plugin_loader import PluginRegistry
 from core.nexus_framework.plugin_SDK import (
     DownloaderProvider,
     MetadataRichness,
     PlaylistSupport,
     ProviderCapabilities,
+    ProviderUnavailableError,
     SearchCapabilities,
 )
 from core.request_manager import HttpError
@@ -464,8 +466,8 @@ class SlskdProvider(DownloaderProvider):
         self.base_url: str | None = None
         self.api_key: str | None = None
         self.download_path: Path = Path("./downloads")
-        self._loop_semaphores: dict[Any, asyncio.Semaphore] = {}
-        self._loop_post_locks: dict[Any, asyncio.Lock] = {}
+        self._loop_semaphores: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+        self._loop_post_locks: weakref.WeakKeyDictionary[Any, asyncio.Lock] = weakref.WeakKeyDictionary()
         self._last_search_post_ts: float = 0.0
         self.min_search_interval_s: float = 3.5  # Prevent Soulseek server burst soft-bans
         self._last_connected_ok_ts: float = 0.0
@@ -476,8 +478,10 @@ class SlskdProvider(DownloaderProvider):
     def search_semaphore(self) -> asyncio.Semaphore:
         """Lazy per-running-event-loop semaphore to prevent cross-event-loop lock errors."""
         loop = asyncio.get_running_loop()
-        if not hasattr(self, "_loop_semaphores"):
-            self._loop_semaphores = {}
+        if not hasattr(self, "_loop_semaphores") or not isinstance(
+            self._loop_semaphores, weakref.WeakKeyDictionary
+        ):
+            self._loop_semaphores = weakref.WeakKeyDictionary()
         if loop not in self._loop_semaphores:
             limit = getattr(self.capabilities, "max_concurrent_searches", 3)
             self._loop_semaphores[loop] = asyncio.Semaphore(limit)
@@ -487,8 +491,10 @@ class SlskdProvider(DownloaderProvider):
     def search_post_lock(self) -> asyncio.Lock:
         """Lazy per-running-event-loop lock serializing POST /searches with Soulseek pacing."""
         loop = asyncio.get_running_loop()
-        if not hasattr(self, "_loop_post_locks"):
-            self._loop_post_locks = {}
+        if not hasattr(self, "_loop_post_locks") or not isinstance(
+            self._loop_post_locks, weakref.WeakKeyDictionary
+        ):
+            self._loop_post_locks = weakref.WeakKeyDictionary()
         if loop not in self._loop_post_locks:
             self._loop_post_locks[loop] = asyncio.Lock()
         return self._loop_post_locks[loop]
@@ -772,7 +778,7 @@ class SlskdProvider(DownloaderProvider):
         )
 
         if echo_track:
-            from core.db.echo_sync_track import EchosyncMedia
+            from core.models import EchosyncMedia
 
             if echo_track.media and len(echo_track.media) > 0:
                 updated_media = [
@@ -1051,7 +1057,7 @@ class SlskdProvider(DownloaderProvider):
                 logger.warning(
                     "Aborting search — slskd is not connected to the Soulseek network"
                 )
-                return []
+                raise ProviderUnavailableError("slskd is not connected to the Soulseek network")
 
             search_data = {
                 "searchText": query,
@@ -1083,7 +1089,7 @@ class SlskdProvider(DownloaderProvider):
                 else:
                     raise
             if not response:
-                return []
+                raise ProviderUnavailableError("slskd search endpoint unreachable")
 
             if isinstance(response, dict):
                 search_id = response.get("id")
@@ -1204,6 +1210,8 @@ class SlskdProvider(DownloaderProvider):
             logger.info(f"Total valid candidate tracks: {len(valid_tracks)}")
             return valid_tracks
 
+        except ProviderUnavailableError:
+            raise
         except Exception as e:
             logger.error(f"Error in atomic search: {e}")
             return []
@@ -1309,6 +1317,8 @@ class SlskdProvider(DownloaderProvider):
 
             # Query the transfers endpoint to find this download
             all_downloads = await self._make_request("GET", "transfers/downloads")
+            if all_downloads is None:
+                raise ProviderUnavailableError("slskd transfers endpoint unreachable")
             directories = self._extract_user_directories(all_downloads, username)
 
             for directory in directories:
@@ -1381,6 +1391,8 @@ class SlskdProvider(DownloaderProvider):
             logger.debug(f"Download not found in active transfers: {download_id}")
             return None
 
+        except ProviderUnavailableError:
+            raise
         except Exception as e:
             logger.error(f"Error getting download status: {e}")
             return None

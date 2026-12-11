@@ -2,7 +2,7 @@ import os
 from unittest.mock import patch
 
 from core.database.repositories.track_repo import TrackRepository
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.metadata.adapter import prune_orphaned_track_if_empty, reconcile_media_assignment
 from database.music_database import Album, Artist, AudioFingerprint, Base, LocalMedia, MusicDatabase, Track
 

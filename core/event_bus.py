@@ -144,56 +144,43 @@ class EventBus:
                     pass
 
     def publish_lightweight(self, payload: dict):
+        import copy
         import inspect
+        import json
         import zlib
 
+        # --- Passport Enforcement ---
         frame = inspect.currentframe()
         try:
-            caller_module = inspect.getmodule(frame.f_back)
-            caller_name = caller_module.__name__ if caller_module else "unknown"
-
-            payload["_origin"] = caller_name
-            if caller_name.startswith("core."):
-                payload["_passport"] = 0
+            caller_mod = frame.f_back.f_globals.get("__name__", "unknown") if frame and frame.f_back else "unknown"
+            if caller_mod.startswith("core."):
+                origin_passport = 0
+                origin_name = "core"
             else:
-                payload["_passport"] = zlib.crc32(caller_name.encode())
+                origin_name = caller_mod.split(".")[-1] if "." in caller_mod else caller_mod
+                origin_passport = zlib.crc32(origin_name.encode("utf-8")) & 0xFFFFFFFF
         finally:
             del frame
+
+        payload["_origin"] = origin_name
+        payload["_passport"] = origin_passport
+        # ----------------------------
+
         event_name = payload.get("event", "UNKNOWN")
 
         with self._lock:
             specific = list(self._subscribers.get(event_name, []))
             universal = list(self._subscribers.get("*", []))
 
-        # --- Passport Enforcement ---
-        import inspect
-        import zlib
-
-        caller_mod = inspect.currentframe().f_back.f_globals.get("__name__", "unknown")
-        if caller_mod.startswith("core."):
-            origin_passport = 0
-            origin_name = "core"
-        else:
-            origin_name = caller_mod.split(".")[-1] if "." in caller_mod else caller_mod
-            origin_passport = zlib.crc32(origin_name.encode("utf-8"))
-
-        payload["_origin"] = origin_name
-        payload["_passport"] = origin_passport
-        # ----------------------------
-
         # OPTIMIZATION: Serialize JSON once for all network subscribers to prevent
         # duplicate CPU work during fan-out broadcasts.
         # Pass serialized string via kwargs to avoid payload mutation.
-        import json
-
         try:
             serialized = json.dumps(payload, default=str)
         except Exception:
             serialized = "{}"
 
         # Push to background dispatcher queue to avoid blocking publisher thread
-        import copy
-
         if not self._running or not self._dispatcher or not self._dispatcher.is_alive():
             self.start()
 

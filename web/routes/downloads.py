@@ -217,6 +217,8 @@ def _get_history_impl():
 
 def _run_downloads_impl():
     try:
+        from core.task_manager.task_queue import job_queue
+
         jobs = jq_list_jobs()
         download_job = next(
             (j for j in jobs if j.get("name") == "download_manager"), None
@@ -228,8 +230,15 @@ def _run_downloads_impl():
                 detail="A download operation is in progress. Please wait for it to complete.",
             )
 
-        dm = get_download_manager()
-        dm.process_downloads_now()
+        if job_queue._running:
+            if not download_job:
+                from services.download_manager import register_download_manager_job
+
+                register_download_manager_job()
+            job_queue.trigger_job_by_name("download_manager")
+        else:
+            dm = get_download_manager()
+            dm.process_downloads_now()
 
         return {"success": True, "message": "DownloadQueue processing triggered"}
     except HTTPException:

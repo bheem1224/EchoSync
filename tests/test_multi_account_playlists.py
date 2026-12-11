@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 from flask import Flask
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 
 # reuse client fixture from other tests
 

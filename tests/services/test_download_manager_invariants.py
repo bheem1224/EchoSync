@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from database.music_database import Artist, Track
 from database.working_database import DownloadQueue, ReviewTask
 from services.auto_importer import AutoImportService

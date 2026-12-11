@@ -2,7 +2,7 @@ import pytest
 from database import _canonicalize_path
 from database.music_database import Album, Artist, Base, LocalMedia, Track, MusicDatabase, generate_nanoid
 from database.working_database import WorkingBase, get_working_database
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.metadata.adapter import reconcile_media_assignment
 from web.routes.metadata_review import _import_single_file
 

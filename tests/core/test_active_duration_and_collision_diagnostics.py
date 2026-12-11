@@ -7,7 +7,7 @@ from pathlib import Path
 
 import echosync_core
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.matching_engine.matching_engine import WeightedMatchingEngine
 from core.matching_engine.scoring_profile import ExactSyncProfile
 from services.playlists_api import resolve_duplicate_matches

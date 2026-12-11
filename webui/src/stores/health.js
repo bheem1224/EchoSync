@@ -1,15 +1,16 @@
 import { writable } from 'svelte/store';
 import apiClient from '../api/client';
+import { telemetryStream } from './telemetryStream';
 
 function createHealthStore() {
-  const { subscribe, set, update } = writable({
+  const { subscribe, set } = writable({
     status: 'unknown',
     services: {},
     lastUpdated: null,
   });
 
   let loading = false;
-  let eventSource = null;
+  let unsubscribeHealth = null;
 
   async function load() {
     if (loading) return;
@@ -37,28 +38,22 @@ function createHealthStore() {
 
   function poll() {
     load();
-    if (eventSource) eventSource.close();
-    eventSource = new EventSource('/api/v1/system/telemetry/stream', { withCredentials: true });
-    eventSource.addEventListener('system_health', (event) => {
-      try {
-        const payload = JSON.parse(event.data);
-        set({
-          status: payload.status || 'unknown',
-          services: payload.results || {},
-          summary: payload.summary || { total: 0, operational: 0 },
-          lastUpdated: new Date(),
-        });
-      } catch (error) {
-        console.error('Failed to parse health SSE event:', error);
-      }
+    if (unsubscribeHealth) unsubscribeHealth();
+    unsubscribeHealth = telemetryStream.subscribeEvent('system_health', (payload) => {
+      set({
+        status: payload.status || 'unknown',
+        services: payload.results || {},
+        summary: payload.summary || { total: 0, operational: 0 },
+        lastUpdated: new Date(),
+      });
     });
-    return eventSource;
+    return unsubscribeHealth;
   }
 
   function stop() {
-    if (eventSource) {
-      eventSource.close();
-      eventSource = null;
+    if (unsubscribeHealth) {
+      unsubscribeHealth();
+      unsubscribeHealth = null;
     }
   }
 

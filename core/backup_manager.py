@@ -229,5 +229,64 @@ class BackupManager:
                     f"Plugin {plugin_id} from backup not found in current store repositories."
                 )
 
+    def create_config_rolling_backup(self, max_retention: int = 3) -> str:
+        """Create a SQLite .backup() snapshot of config.db with strict retention pruning."""
+        rolling_dir = self.backups_dir / "config_rolling"
+        rolling_dir.mkdir(parents=True, exist_ok=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        target_path = rolling_dir / f"config_backup_{timestamp}.db"
+        self._sqlite_backup(config_manager.database_path, target_path)
+
+        retention = max(1, int(max_retention))
+        existing = sorted(
+            rolling_dir.glob("config_backup_*.db"),
+            key=lambda p: (p.stat().st_mtime, p.name),
+            reverse=True,
+        )
+        for stale_file in existing[retention:]:
+            try:
+                stale_file.unlink()
+                logger.debug(f"Pruned old rolling config backup: {stale_file.name}")
+            except OSError as exc:
+                logger.warning(f"Failed to prune rolling config backup {stale_file.name}: {exc}")
+
+        return str(target_path)
+
+    def vacuum_databases(self) -> dict[str, bool]:
+        """Run SQLite VACUUM on config.db and working.db using autocommit connections under db_write_lease."""
+        from core.task_manager.task_queue import db_write_lease
+        from database.working_database import get_working_database
+
+        targets = {
+            "config.db": Path(config_manager.database_path),
+            "working.db": Path(get_working_database().database_path),
+        }
+        results: dict[str, bool] = {}
+
+        with db_write_lease(task_name="sqlite_vacuum"):
+            for label, db_path in targets.items():
+                if not db_path.exists():
+                    results[label] = False
+                    continue
+                conn = None
+                try:
+                    # isolation_level=None guarantees autocommit mode so VACUUM runs outside a transaction
+                    conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
+                    conn.execute("PRAGMA busy_timeout = 5000")
+                    conn.execute("VACUUM")
+                    results[label] = True
+                    logger.info(f"SQLite VACUUM completed for {label}")
+                except Exception as exc:
+                    logger.error(f"SQLite VACUUM failed for {label}: {exc}")
+                    results[label] = False
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+        return results
+
 
 backup_manager = BackupManager()

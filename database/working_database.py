@@ -106,6 +106,27 @@ class WatchlistArtist(WorkingBase):
 
 
 
+class UserOverrideCache(WorkingBase):
+    """Authoritative user-approved Chromaprint -> metadata override cache."""
+
+    __tablename__ = "user_overrides_cache"
+    __table_args__ = (UniqueConstraint("chromaprint", "duration_seconds", name="uq_user_override_fp_dur"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    chromaprint: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String, nullable=False)
+    artist: Mapped[str] = mapped_column(String, nullable=False)
+    album: Mapped[str | None] = mapped_column(String, nullable=True)
+    edition: Mapped[str | None] = mapped_column(String, nullable=True)
+    musicbrainz_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    mb_release_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    isrc: Mapped[str | None] = mapped_column(String, nullable=True)
+    source: Mapped[str] = mapped_column(String, nullable=False, default="manual_review")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, onupdate=utc_now)
+
+
 class ReviewTask(WorkingBase):
     """Model for items in the Metadata Review Queue."""
 
@@ -556,6 +577,128 @@ class WorkingDatabase:
         """
         return PluginDatabaseFactory(plugin_id)
 
+    def upsert_user_override(
+        self,
+        chromaprint: str,
+        duration_seconds: int,
+        title: str,
+        artist: str,
+        *,
+        album: str | None = None,
+        edition: str | None = None,
+        musicbrainz_id: str | None = None,
+        mb_release_id: str | None = None,
+        isrc: str | None = None,
+        source: str = "manual_review",
+    ) -> UserOverrideCache | None:
+        """Insert or update an authoritative Chromaprint -> metadata override."""
+        fp = str(chromaprint or "").strip()
+        clean_title = str(title or "").strip()
+        clean_artist = str(artist or "").strip()
+        if not fp or not clean_title or not clean_artist:
+            return None
+
+        dur = max(0, int(duration_seconds or 0))
+        with self.session_scope() as session:
+            existing = (
+                session.query(UserOverrideCache)
+                .filter(
+                    UserOverrideCache.chromaprint == fp,
+                    UserOverrideCache.duration_seconds == dur,
+                )
+                .first()
+            )
+            if existing:
+                existing.title = clean_title
+                existing.artist = clean_artist
+                existing.album = str(album).strip() if album else None
+                existing.edition = str(edition).strip() if edition else None
+                existing.musicbrainz_id = str(musicbrainz_id).strip() if musicbrainz_id else None
+                existing.mb_release_id = str(mb_release_id).strip() if mb_release_id else None
+                existing.isrc = str(isrc).strip() if isrc else None
+                existing.source = str(source or "manual_review")
+                existing.updated_at = utc_now()
+                session.flush()
+                return existing
+
+            row = UserOverrideCache(
+                chromaprint=fp,
+                duration_seconds=dur,
+                title=clean_title,
+                artist=clean_artist,
+                album=str(album).strip() if album else None,
+                edition=str(edition).strip() if edition else None,
+                musicbrainz_id=str(musicbrainz_id).strip() if musicbrainz_id else None,
+                mb_release_id=str(mb_release_id).strip() if mb_release_id else None,
+                isrc=str(isrc).strip() if isrc else None,
+                source=str(source or "manual_review"),
+            )
+            session.add(row)
+            session.flush()
+            return row
+
+    def find_user_override(
+        self,
+        chromaprint: str,
+        duration_seconds: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Lookup an authoritative user override by exact or near-match Chromaprint."""
+        fp = str(chromaprint or "").strip()
+        if not fp:
+            return None
+
+        dur = int(duration_seconds) if duration_seconds is not None and duration_seconds > 0 else None
+        with self.session_scope() as session:
+            exact = (
+                session.query(UserOverrideCache)
+                .filter(UserOverrideCache.chromaprint == fp)
+                .first()
+            )
+            if exact is not None and (dur is None or exact.duration_seconds == 0 or abs(dur - exact.duration_seconds) <= 5):
+                return {
+                    "title": exact.title,
+                    "artist": exact.artist,
+                    "album": exact.album,
+                    "edition": exact.edition,
+                    "musicbrainz_id": exact.musicbrainz_id,
+                    "mb_release_id": exact.mb_release_id,
+                    "isrc": exact.isrc,
+                    "duration_seconds": exact.duration_seconds,
+                    "source": exact.source,
+                }
+
+            if dur is not None:
+                candidates = (
+                    session.query(UserOverrideCache)
+                    .filter(
+                        UserOverrideCache.duration_seconds >= max(0, dur - 3),
+                        UserOverrideCache.duration_seconds <= dur + 3,
+                    )
+                    .limit(50)
+                    .all()
+                )
+                if candidates:
+                    try:
+                        import echosync_core
+
+                        for cand in candidates:
+                            sim = echosync_core.compare_chromaprints(fp, cand.chromaprint)
+                            if sim is not None and float(sim) >= 0.90:
+                                return {
+                                    "title": cand.title,
+                                    "artist": cand.artist,
+                                    "album": cand.album,
+                                    "edition": cand.edition,
+                                    "musicbrainz_id": cand.musicbrainz_id,
+                                    "mb_release_id": cand.mb_release_id,
+                                    "isrc": cand.isrc,
+                                    "duration_seconds": cand.duration_seconds,
+                                    "source": cand.source,
+                                }
+                    except Exception:
+                        pass
+        return None
+
     def dispose(self) -> None:
         self.engine.dispose()
 
@@ -593,6 +736,7 @@ __all__ = [
     "SuggestionStagingQueue",
     "UserAlbumRating",
     "UserArtistRating",
+    "UserOverrideCache",
     "UserRating",
     "UserTrackState",
     "VirtualTrackCache",

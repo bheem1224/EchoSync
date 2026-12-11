@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session, joinedload
 from core.database.utils import calculate_safe_batch_size
 
 # Canonical model: EchosyncTrack + EchosyncMedia from core.db
-from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+from core.models import EchosyncMedia, EchosyncTrack
 from core.matching_engine.text_utils import split_artists
 from core.metadata.schemas import EntityAliasProposal
 from core.security.rbac import Principal, enforce_contract_scope

@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+from core.models import EchosyncMedia, EchosyncTrack
 from core.matching_engine.matching_engine import (
     WeightedMatchingEngine,
     evaluate_version_compatibility,

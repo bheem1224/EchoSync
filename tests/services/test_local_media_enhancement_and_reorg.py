@@ -2,7 +2,7 @@ import os
 from unittest.mock import patch
 
 from core.database.repositories.track_repo import MediaTrackTuple, TrackRepository
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.matching_engine.fingerprinting import FingerprintMatcher
 from core.metadata.adapter import reconcile_media_assignment
 from core.path_formatter import ensure_path_invariance

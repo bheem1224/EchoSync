@@ -17,7 +17,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from ..db.echo_sync_track import EchosyncTrack, QualityTag, classify_version_type
+from ..models import EchosyncTrack, QualityTag, classify_version_type
 from .fingerprinting import FingerprintCache, FingerprintGenerator
 
 logger = logging.getLogger(__name__)

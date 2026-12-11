@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 from typing import Any, Protocol
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.enums import Capability
 from core.matching_engine import text_utils
 from core.nexus_framework.sdk.facades import (
@@ -32,6 +32,10 @@ from core.nexus_framework.sdk.facades import (
 )
 from core.request_manager import RequestManager
 from time_utils import utc_now
+
+
+class ProviderUnavailableError(RuntimeError):
+    """Raised when an upstream provider/daemon is unreachable, disconnected, or crashed."""
 
 
 def hookimpl(func: Callable[..., Any] | None = None, **kwargs: Any) -> Callable[..., Any]:
@@ -434,7 +438,7 @@ class PluginBase(ABC):
             ]
         )
         if has_media_params:
-            from core.db.echo_sync_track import EchosyncMedia
+            from core.models import EchosyncMedia
 
             media = EchosyncMedia(
                 file_path=file_path,

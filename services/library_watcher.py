@@ -63,7 +63,7 @@ from watchdog.events import (  # type: ignore[import-untyped]
 )
 from watchdog.observers import Observer  # type: ignore[import-untyped]
 
-from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+from core.models import EchosyncMedia, EchosyncTrack
 from core.event_bus import event_bus
 from core.settings import config_manager
 from core.task_manager.task_queue import db_write_lease

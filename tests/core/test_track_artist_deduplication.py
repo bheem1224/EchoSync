@@ -2,7 +2,7 @@
 
 from database.music_database import Base, MusicDatabase, Track, Artist, TrackArtist, LocalMedia
 from core.metadata.adapter import ResolutionAdapter, reconcile_media_assignment
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 
 
 def test_hydrate_track_deduplicates_redundant_artists(tmp_path):

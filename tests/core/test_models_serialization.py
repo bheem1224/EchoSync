@@ -1,6 +1,6 @@
 from typing import Any
 
-from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+from core.models import EchosyncMedia, EchosyncTrack
 
 
 def test_core_model_to_dict_includes_extended_metadata_fields():

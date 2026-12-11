@@ -994,6 +994,46 @@ class AutoImportService:
                                     # Verification succeeded — delete any earlier staged unidentifiable Pick #1
                                     self._cleanup_staged_unidentifiable(dl_id)
                                     dm.handle_verification_success(dl_id, file_path=str(file_path))
+                            else:
+                                # Manual drop (non-download): apply integrity triage policy using single-pass analysis
+                                analysis = (getattr(res, "extra_metadata", None) or {}).get("audio_analysis")
+                                integrity_warning = self._build_integrity_warning(file_path, analysis)
+                                if integrity_warning:
+                                    res_dict["integrity_warning"] = integrity_warning
+                                    triage_policy = str(
+                                        config_manager.get("import.integrity_triage_policy") or "quarantine"
+                                    ).strip().lower()
+                                    if triage_policy == "strict" and integrity_warning["code"] == "CORRUPT_AUDIO":
+                                        logger.warning(
+                                            "Integrity triage (strict) auto-purging corrupt file %s: %s",
+                                            file_path.name,
+                                            integrity_warning["message"],
+                                        )
+                                        try:
+                                            from core.io_gatekeeper import Gatekeeper
+
+                                            Gatekeeper.authorize_and_execute(
+                                                {"operation": "delete", "src": str(file_path)}
+                                            )
+                                        except Exception as del_err:
+                                            logger.error("Failed to purge corrupt file %s: %s", file_path, del_err)
+                                        batch_stats["failed"] += 1
+                                        continue
+                                    if triage_policy in ("quarantine", "strict"):
+                                        logger.warning(
+                                            "Integrity triage (%s) quarantining %s: %s",
+                                            triage_policy,
+                                            file_path.name,
+                                            integrity_warning["message"],
+                                        )
+                                        self.enhancer.create_or_update_review_task(
+                                            str(file_path),
+                                            f"Integrity Warning: {integrity_warning['message']}",
+                                            match_data=res_dict,
+                                            confidence_score=confidence,
+                                        )
+                                        batch_stats["pending_review"] += 1
+                                        continue
 
                             # Finally Decide
                             if metadata and confidence >= confidence_threshold:
@@ -1051,7 +1091,7 @@ class AutoImportService:
         """Find a VERIFYING/DOWNLOADING DownloadQueue entry corresponding to *file_path*."""
         try:
             from core.database.models.working import DownloadQueue, DownloadStatus
-            from core.db.echo_sync_track import EchosyncTrack
+            from core.models import EchosyncTrack
 
             target_name = file_path.name.lower()
             target_str = str(file_path).replace("\\", "/").lower()
@@ -1115,6 +1155,41 @@ class AutoImportService:
         except Exception as exc:
             logger.debug("Failed to delete staged file %s: %s", staged_path, exc)
 
+    @staticmethod
+    def _build_integrity_warning(file_path: Path, analysis: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Build a structured integrity warning dict from Rust AudioAnalysisReport, or None if clean."""
+        if not analysis or not isinstance(analysis, dict):
+            return None
+        ext_lower = file_path.suffix.lower().lstrip(".")
+        is_lossless_pcm = ext_lower in {"flac", "wav", "alac", "aiff"}
+
+        if analysis.get("is_corrupt"):
+            decode_errors = int(analysis.get("decode_error_count") or 0)
+            return {
+                "code": "CORRUPT_AUDIO",
+                "severity": "error",
+                "message": f"Corrupt audio stream detected (decode_errors={decode_errors}).",
+                "details": {"decode_error_count": decode_errors},
+            }
+        if is_lossless_pcm and analysis.get("is_fake_lossless"):
+            cutoff = float(analysis.get("estimated_cutoff_hz") or 0.0)
+            drop_db = float(analysis.get("high_freq_drop_db") or 0.0)
+            return {
+                "code": "FAKE_LOSSLESS",
+                "severity": "warning",
+                "message": f"Suspected fake lossless transcode (cutoff={cutoff:.0f}Hz, drop={drop_db:.1f}dB).",
+                "details": {"estimated_cutoff_hz": cutoff, "high_freq_drop_db": drop_db},
+            }
+        if analysis.get("has_interior_silence_dropout"):
+            gap_ms = int(analysis.get("max_interior_silence_ms") or 0)
+            return {
+                "code": "INTERIOR_SILENCE_DROPOUT",
+                "severity": "warning",
+                "message": f"Interior digital-zero silence dropout detected ({gap_ms}ms).",
+                "details": {"max_interior_silence_ms": gap_ms},
+            }
+        return None
+
     def _verify_downloaded_file_against_intent(
         self,
         file_path: Path,
@@ -1145,15 +1220,23 @@ class AutoImportService:
             return False, "CORRUPT_AUDIO"
 
         # 2. Single-pass Rust PCM decode + spectral fake-lossless + mid-track digital-zero dropout check
+        # Reuse audio_analysis cached on resolved_track.extra_metadata when available to avoid double decode.
         ext_lower = file_path.suffix.lower().lstrip(".")
         is_lossless_pcm = ext_lower in {"flac", "wav", "alac", "aiff"}
         active_dur_ms = None
         if ext_lower not in {"dsf", "dff", "dsd"}:
             try:
-                if hasattr(echosync_core, "analyze_and_fingerprint_audio"):
+                cached_analysis = (
+                    (getattr(resolved_track, "extra_metadata", None) or {}).get("audio_analysis")
+                    if resolved_track is not None
+                    else None
+                )
+                analysis = cached_analysis if isinstance(cached_analysis, dict) else None
+                if analysis is None and hasattr(echosync_core, "analyze_and_fingerprint_audio"):
                     analysis = echosync_core.analyze_and_fingerprint_audio(
                         str(file_path), True, is_lossless_pcm
                     )
+                if isinstance(analysis, dict):
                     if analysis.get("is_corrupt"):
                         return False, f"CORRUPT_AUDIO (decode_errors={analysis.get('decode_error_count', 0)})"
                     if is_lossless_pcm and analysis.get("is_fake_lossless"):
@@ -1325,7 +1408,7 @@ class AutoImportService:
     @staticmethod
     def _build_import_track_dto(dest_path: Path, meta: dict[str, Any]) -> Any:
         """Build a normalized EchosyncTrack + EchosyncMedia DTO for imported file persistence."""
-        from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+        from core.models import EchosyncMedia, EchosyncTrack
         from core.matching_engine.track_parser import normalize_track_dto
         from services.library_watcher import _coerce_optional_int
 

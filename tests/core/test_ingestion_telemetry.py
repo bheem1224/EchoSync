@@ -8,7 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from core.database.repositories.track_repo import TrackRepository
-from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+from core.models import EchosyncMedia, EchosyncTrack
 from core.orchestrator.ingestion import _parse_telemetry_dict
 from database.music_database import Base, LocalMedia
 

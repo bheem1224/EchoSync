@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from core.database.repositories.track_repo import TrackRepository, bulk_upsert_tracks
 from core.database.utils import calculate_safe_batch_size
-from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+from core.models import EchosyncMedia, EchosyncTrack
 from core.task_manager import db_write_lease
 from database.music_database import get_database
 

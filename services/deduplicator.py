@@ -13,7 +13,7 @@ from typing import Any
 from sqlalchemy import func
 from sqlalchemy.orm import joinedload, selectinload
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.event_bus import event_bus
 from core.matching_engine.fingerprinting import FingerprintGenerator
 from core.matching_engine.matching_engine import WeightedMatchingEngine

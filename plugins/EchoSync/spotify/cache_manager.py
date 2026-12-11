@@ -205,7 +205,7 @@ class SpotifyCacheManager:
             items = tracks_page.get("items", []) if isinstance(tracks_page, dict) else []
             if not items:
                 return None
-            from core.db.echo_sync_track import EchosyncTrack
+            from core.models import EchosyncTrack
 
             tracks = []
             for item in items:

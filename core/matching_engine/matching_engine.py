@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any
 
-from ..db.echo_sync_track import EchosyncTrack
+from ..models import EchosyncTrack
 from .fingerprinting import FingerprintMatcher
 from .scoring_profile import ScoringProfile
 from .text_utils import _cmp_artists

@@ -1,6 +1,6 @@
 from typing import Any
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.nexus_framework.plugin_SDK import (
     MetadataRichness,
     PlaylistSupport,

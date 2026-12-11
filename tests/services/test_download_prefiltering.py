@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from plugins.EchoSync.slskd.client import SlskdProvider
 from services.download_manager import DownloadManager
 
@@ -157,7 +157,7 @@ class TestDownloadManagerMatchingAndFallback:
             status_updates.append((download_id, status, provider_id))
         )
 
-        from core.db.echo_sync_track import EchosyncMedia
+        from core.models import EchosyncMedia
 
         candidate = EchosyncTrack(
             raw_title="Song",
@@ -283,7 +283,7 @@ class TestDownloadManagerMatchingAndFallback:
             status_updates.append((download_id, status, provider_id))
         )
 
-        from core.db.echo_sync_track import EchosyncMedia
+        from core.models import EchosyncMedia
 
         candidateA = EchosyncTrack(
             raw_title="Song A",

@@ -1,6 +1,6 @@
 import math
 from typing import Any
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.matching_engine.trust_gate import clean_title_from_filename, is_generic_title
 from core.metadata.isrc_registry import calculate_isrc_penalty_or_bonus
 

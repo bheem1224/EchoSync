@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from services.download_manager import DownloadManager
 
 

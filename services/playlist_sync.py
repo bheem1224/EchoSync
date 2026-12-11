@@ -24,7 +24,7 @@ import zlib
 from sqlalchemy import text
 from sqlalchemy.orm import joinedload
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.event_bus import event_bus
 from core.hook_manager import hook_manager
 from core.matching_engine.matching_engine import WeightedMatchingEngine

@@ -598,7 +598,7 @@ def _sync_to_plex(
                 except Exception as pre_err:
                     logger.debug(f"Failed to prefetch Track/LocalMedia for sync recovery: {pre_err}")
 
-            from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+            from core.models import EchosyncMedia, EchosyncTrack
 
             for idx, m in enumerate(valid_match_items):
                 rk = m.get("target_identifier")

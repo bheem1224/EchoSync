@@ -25,7 +25,7 @@ from sqlalchemy.orm.attributes import (  # pyright: ignore[reportMissingImports]
     flag_modified,  # pyright: ignore[reportMissingImports]
 )
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.enums import Capability
 from core.hook_manager import hook_manager
 from core.matching_engine.fingerprinting import FingerprintGenerator
@@ -486,7 +486,7 @@ def revert_track_metadata_from_disk(track_id: int, session: Any | None = None) -
 
     clearing erroneous MusicBrainz ID and ISRC.
     """
-    from core.db.echo_sync_track import EchosyncTrack
+    from core.models import EchosyncTrack
     from core.matching_engine.text_utils import normalize_title
     from core.utils import PathMapper
     from database.music_database import LocalMedia, Track, get_database
@@ -1713,7 +1713,7 @@ class RetroactiveEnhancer:
                 existing = session.query(ReviewTask).filter(ReviewTask.file_path == file_path_str).first()
 
                 # 2. Get/Create EchosyncTrack
-                from core.db.echo_sync_track import EchosyncTrack
+                from core.models import EchosyncTrack
                 from core.matching_engine.fingerprinting import FingerprintGenerator
 
                 track = None
@@ -2128,7 +2128,7 @@ class RetroactiveEnhancer:
 
         import echosync_core
 
-        from core.db.echo_sync_track import EchosyncTrack
+        from core.models import EchosyncTrack
         from core.task_manager import is_paused, wait_for_resume
         from core.utils import PathMapper
         from database.music_database import (

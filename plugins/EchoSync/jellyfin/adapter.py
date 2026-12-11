@@ -7,8 +7,8 @@ and attaches Jellyfin PluginRef. Adheres to Track-centric architecture.
 
 from typing import Any
 
-from core.db.echo_sync_track import EchosyncTrack
-from core.db.echo_sync_track import EchosyncTrack as Track
+from core.models import EchosyncTrack
+from core.models import EchosyncTrack as Track
 
 # (removed get_music_database import)
 from core.nexus_framework.plugin_SDK import PluginBase
@@ -228,7 +228,7 @@ class JellyfinAdapter:
         updates = {k: v for k, v in updates.items() if v is not None}
         track = self.enrich_track(track_id, **updates)
         try:
-            from core.db.echo_sync_track import DownloadStatus
+            from core.models import DownloadStatus
 
             status = (
                 DownloadStatus.VERIFIED.value

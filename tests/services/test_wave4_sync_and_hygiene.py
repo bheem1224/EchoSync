@@ -11,7 +11,7 @@ import uuid
 from fastapi.testclient import TestClient
 import pytest
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.sync_history import sync_history
 from database.music_database import (
     Artist,

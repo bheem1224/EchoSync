@@ -2,7 +2,7 @@
 
 from unittest.mock import MagicMock
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.matching_engine.track_parser import normalize_track_dto
 from core.metadata.adapter import ResolutionAdapter
 from core.metadata.engine import _create_resolved_track

@@ -48,7 +48,7 @@ def _get_slskd_provider():
         from core.plugins.sdk import compute_plugin_crc32
 
         p_id = compute_plugin_crc32(PLUGIN_NAMESPACE)
-        instance = PluginRegistry.get_instance(p_id)
+        instance = PluginRegistry.get_plugin(p_id)
         if instance and isinstance(instance, SlskdProvider):
             return instance
     except Exception:

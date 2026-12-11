@@ -1,5 +1,6 @@
 import { writable } from 'svelte/store';
 import apiClient from '../api/client';
+import { telemetryStream } from './telemetryStream';
 
 function createSystemStatusStore() {
   const { subscribe, set, update } = writable({
@@ -10,7 +11,8 @@ function createSystemStatusStore() {
     lastUpdated: null,
   });
 
-  let eventSource = null;
+  let unsubscribeHealth = null;
+  let unsubscribeError = null;
   // Require 4 consecutive failures before showing the offline banner.
   let consecutiveFailures = 0;
   const FAILURES_BEFORE_OFFLINE = 4;
@@ -33,46 +35,39 @@ function createSystemStatusStore() {
   }
 
   function startPolling() {
-    if (eventSource) return;
+    if (unsubscribeHealth) return;
     // Initial fetch for instantaneous render
     load();
 
-    try {
-      eventSource = new EventSource('/api/v1/system/tasks/stream');
-      eventSource.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          consecutiveFailures = 0;
-          const system = data.system || {};
-          const health = data.health || {};
-          set({
-            status: system.status || health.status || 'online',
-            restart_pending: Boolean(system.restart_pending),
-            platform: system.platform || null,
-            python_version: system.python_version || null,
-            uptime: system.uptime,
-            lastUpdated: new Date(),
-          });
-        } catch (err) {
-          console.error('Failed to parse system status SSE event:', err);
-        }
-      };
+    unsubscribeHealth = telemetryStream.subscribeEvent('system_health', (data) => {
+      consecutiveFailures = 0;
+      const system = data.system || {};
+      set({
+        status: system.status || data.status || 'online',
+        restart_pending: Boolean(system.restart_pending),
+        platform: system.platform || null,
+        python_version: system.python_version || null,
+        uptime: system.uptime,
+        lastUpdated: new Date(),
+      });
+    });
 
-      eventSource.onerror = () => {
-        consecutiveFailures += 1;
-        if (consecutiveFailures >= FAILURES_BEFORE_OFFLINE) {
-          update(state => ({ ...state, status: 'offline' }));
-        }
-      };
-    } catch (err) {
-      console.error('Failed to establish EventSource connection:', err);
-    }
+    unsubscribeError = telemetryStream.onError(() => {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= FAILURES_BEFORE_OFFLINE) {
+        update(state => ({ ...state, status: 'offline' }));
+      }
+    });
   }
 
   function stopPolling() {
-    if (eventSource) {
-      eventSource.close();
-      eventSource = null;
+    if (unsubscribeHealth) {
+      unsubscribeHealth();
+      unsubscribeHealth = null;
+    }
+    if (unsubscribeError) {
+      unsubscribeError();
+      unsubscribeError = null;
     }
     consecutiveFailures = 0;
   }

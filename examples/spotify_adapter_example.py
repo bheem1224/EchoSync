@@ -7,7 +7,7 @@ BEFORE (Current): SpotifyClient owns Track data
 AFTER (New): SpotifyAdapter creates stubs through music_database
 """
 
-from core.db.echo_sync_track import EchosyncTrack as Track
+from core.models import EchosyncTrack as Track
 from database.music_database import MusicDatabase
 
 

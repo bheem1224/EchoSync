@@ -5,7 +5,7 @@ and multi-tier quality pre-filtering.
 
 from unittest.mock import MagicMock
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.enums import Capability
 from core.matching_engine.text_utils import (
     sanitize_query_for_wire,

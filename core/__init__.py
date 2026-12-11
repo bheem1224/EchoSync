@@ -22,7 +22,7 @@ from .caching import (
     get_cache,
     plugin_cache,
 )
-from .db.echo_sync_track import (
+from .models import (
     EchosyncMedia,
     EchosyncTrack,
     QualityTag,

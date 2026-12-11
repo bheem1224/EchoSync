@@ -1,6 +1,6 @@
 from unittest.mock import MagicMock, patch
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from database.working_database import ReviewTask, get_working_database
 from web.routes.metadata_review import (
     MusicBrainzLookupRequest,

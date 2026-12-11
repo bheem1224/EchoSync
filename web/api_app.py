@@ -210,6 +210,12 @@ async def lifespan(app: FastAPI):
     # Clean shutdown sequence
     from core.event_bus import event_bus
     from core.task_manager.task_queue import stop_job_queue
+    from core.task_manager.telemetry_sampler import get_telemetry_sampler
+
+    try:
+        get_telemetry_sampler().stop()
+    except Exception as e:
+        logger.warning(f"Error stopping TelemetrySampler during lifespan shutdown: {e}")
 
     try:
         stop_job_queue()
@@ -262,7 +268,7 @@ async def lifespan(app: FastAPI):
 def create_app(testing: bool = False) -> FastAPI:
     app = FastAPI(
         title="EchoSync Enterprise API",
-        version="2.5.0",
+        version="2.5.1",
         docs_url="/docs",
         redoc_url="/redoc",
         lifespan=lifespan,

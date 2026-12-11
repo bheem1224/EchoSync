@@ -10,7 +10,7 @@ Adapters NEVER own data; all operations go through MusicDatabase.
 # (removed get_music_database import)
 from typing import Any
 
-from core.db.echo_sync_track import EchosyncTrack as Track
+from core.models import EchosyncTrack as Track
 from core.tiered_logger import get_logger
 
 

@@ -146,6 +146,8 @@
     !normalizeUnknown(task.detected_metadata.raw_title) &&
     !normalizeUnknown(task.detected_metadata.artist_name);
 
+  $: integrityWarning = task?.integrity_warning || null;
+
   $: streamUrl = task?.id
     ? `${API_BASE_URL}/core/metadata_review/${task.id}/stream`
     : "";
@@ -1207,6 +1209,21 @@
             Proposed Metadata (Editable)
           </h4>
 
+          {#if integrityWarning}
+            <div
+              class="mb-3 rounded-lg border border-rose-600/60 bg-rose-950/60 px-3 py-2.5 text-xs text-rose-200 flex items-start gap-2"
+              role="alert"
+            >
+              <span class="font-mono font-bold text-rose-400 shrink-0">[!]</span>
+              <div>
+                <div class="font-semibold text-rose-100">
+                  Integrity Warning: {integrityWarning.code || "AUDIO_INTEGRITY"}
+                </div>
+                <p class="text-rose-200/90 mt-0.5">{integrityWarning.message}</p>
+              </div>
+            </div>
+          {/if}
+
           {#if noTagsWarning}
             <div
               class="mb-4 px-3 py-2 rounded border border-amber-500/50 bg-amber-950/30 text-amber-200 text-sm flex items-start gap-2"
@@ -1909,7 +1926,7 @@
               </svg>
               Approving...
             {:else}
-              Approve & Import
+              {integrityWarning ? "Force Import" : "Approve & Import"}
             {/if}
           </button>
         </div>

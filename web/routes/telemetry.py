@@ -1,12 +1,12 @@
 import asyncio
 import json
-import os
+import time
 
-import psutil
 from fastapi import APIRouter, Request
 from sse_starlette.sse import EventSourceResponse
 
-from core.task_manager.health_service import get_system_health
+from core.event_bus import event_bus
+from core.task_manager.telemetry_sampler import get_telemetry_sampler
 from core.tiered_logger import get_logger
 
 logger = get_logger("telemetry_route")
@@ -17,97 +17,103 @@ router = APIRouter(prefix="/api/v1/system/telemetry", tags=["Telemetry"])
 @router.get("/stream")
 async def telemetry_stream(request: Request):
     """
-    Unified SSE telemetry endpoint streaming:
-    - system_stats: CPU, Memory, Disk
-    - system_health: Health service summary and status
+    Unified SSE telemetry multiplexer streaming:
+    - system_stats: CPU, Memory, Disk (from background TelemetrySampler)
+    - system_health: Health service summary, status, and runtime info
     - queue_summary: Download queue active vs queued counts
+    - task_queue_update: JobQueue running/pending/blocked jobs & stats
+    - plugin_telemetry: Real-time plugin events emitted via sdk.telemetry.emit()
     """
 
     async def event_generator():
-        process = psutil.Process(os.getpid())
-        while True:
-            if await request.is_disconnected():
-                break
+        sampler = get_telemetry_sampler()
+        loop = asyncio.get_running_loop()
+        plugin_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=100)
+
+        def _on_plugin_telemetry(payload: dict) -> None:
+            if not isinstance(payload, dict):
+                return
+            event_frame = {
+                "plugin_id": payload.get("plugin_id"),
+                "plugin_name": payload.get("plugin_name"),
+                "telemetry_event": payload.get("telemetry_event"),
+                "payload": payload.get("payload", {}),
+                "_origin": payload.get("_origin"),
+                "_passport": payload.get("_passport"),
+            }
+
+            def _enqueue() -> None:
+                if plugin_queue.full():
+                    try:
+                        plugin_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    plugin_queue.put_nowait(event_frame)
+                except asyncio.QueueFull:
+                    pass
 
             try:
-                # 1. System Stats (non-blocking)
-                sys_mem = psutil.virtual_memory()
-                sys_cpu = psutil.cpu_percent(interval=None)
-                app_cpu = process.cpu_percent(interval=None)
-                app_mem = process.memory_info().rss
-                disk_stats = psutil.disk_usage(os.getcwd())._asdict()
+                loop.call_soon_threadsafe(_enqueue)
+            except RuntimeError:
+                pass
 
-                stats_payload = {
-                    "memory": {
-                        "total": sys_mem.total,
-                        "available": sys_mem.available,
-                        "percent": sys_mem.percent,
-                        "app_rss": app_mem,
-                    },
-                    "cpu": {
-                        "system": sys_cpu,
-                        "app": app_cpu,
-                    },
-                    "disk": disk_stats,
-                }
-                yield {
-                    "event": "system_stats",
-                    "data": json.dumps(stats_payload),
-                }
+        event_bus.subscribe("PLUGIN_TELEMETRY", _on_plugin_telemetry)
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
 
-                # 2. System Health
                 try:
-                    health_payload = get_system_health()
-                except Exception as he:
-                    logger.debug(f"Failed to gather health for telemetry stream: {he}")
-                    health_payload = {"status": "unknown", "error": str(he)}
+                    snap = sampler.get_snapshot()
 
-                yield {
-                    "event": "system_health",
-                    "data": json.dumps(health_payload),
-                }
+                    yield {
+                        "event": "system_stats",
+                        "data": json.dumps(snap["system_stats"], default=str),
+                    }
+                    yield {
+                        "event": "system_health",
+                        "data": json.dumps(snap["system_health"], default=str),
+                    }
+                    yield {
+                        "event": "queue_summary",
+                        "data": json.dumps(snap["queue_summary"], default=str),
+                    }
+                    yield {
+                        "event": "task_queue_update",
+                        "data": json.dumps(snap["task_queue_update"], default=str),
+                    }
 
-                # 3. Queue Summary
-                queue_summary = {"active": 0, "queued": 0}
-                try:
-                    from core.database.models.working import DownloadQueue, DownloadStatus
-                    from database.working_database import get_working_database
+                    # Drain any queued plugin telemetry events and wait up to 2.0s for new ones
+                    deadline = time.monotonic() + 2.0
+                    while True:
+                        while not plugin_queue.empty():
+                            p_evt = plugin_queue.get_nowait()
+                            yield {
+                                "event": "plugin_telemetry",
+                                "data": json.dumps(p_evt, default=str),
+                            }
 
-                    w_db = get_working_database()
-                    with w_db.session_scope() as session:
-                        active_count = (
-                            session.query(DownloadQueue)
-                            .filter(
-                                DownloadQueue.status.in_(
-                                    [
-                                        DownloadStatus.DOWNLOADING.value,
-                                        DownloadStatus.SEARCHING.value,
-                                        DownloadStatus.VERIFYING.value,
-                                        DownloadStatus.RETRYING.value,
-                                    ]
-                                )
-                            )
-                            .count()
-                        )
-                        queued_count = (
-                            session.query(DownloadQueue)
-                            .filter(DownloadQueue.status == DownloadStatus.QUEUED.value)
-                            .count()
-                        )
-                        queue_summary = {"active": active_count, "queued": queued_count}
-                except Exception as qe:
-                    logger.debug(f"Failed to fetch queue summary for telemetry stream: {qe}")
+                        if await request.is_disconnected():
+                            return
 
-                yield {
-                    "event": "queue_summary",
-                    "data": json.dumps(queue_summary),
-                }
-
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"Error in telemetry event generator: {e}")
-
-            await asyncio.sleep(2.0)
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        try:
+                            p_evt = await asyncio.wait_for(plugin_queue.get(), timeout=remaining)
+                            yield {
+                                "event": "plugin_telemetry",
+                                "data": json.dumps(p_evt, default=str),
+                            }
+                        except TimeoutError:
+                            break
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    logger.error(f"Error in telemetry event generator: {e}")
+                    await asyncio.sleep(2.0)
+        finally:
+            event_bus.unsubscribe("PLUGIN_TELEMETRY", _on_plugin_telemetry)
 
     return EventSourceResponse(event_generator(), ping=15)

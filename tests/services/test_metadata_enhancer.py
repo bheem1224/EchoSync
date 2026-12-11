@@ -1,7 +1,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from services.metadata_enhancer import RetroactiveEnhancer
 
 

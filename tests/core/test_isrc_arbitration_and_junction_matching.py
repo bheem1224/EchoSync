@@ -12,7 +12,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 import echosync_core
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.matching_engine.fingerprinting import FingerprintGenerator
 from core.matching_engine.matching_engine import MatchingEngine, WeightedMatchingEngine
 from core.matching_engine.scoring_profile import ExactSyncProfile

@@ -15,7 +15,7 @@ from plexapi.exceptions import NotFound
 from plexapi.library import MusicSection
 from plexapi.server import PlexServer
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.task_manager.health import HealthCheckResult
 from core.nexus_framework.plugin_SDK import (
     MediaServerProvider,
@@ -1835,7 +1835,7 @@ class PlexClient(MediaServerProvider):
                     }
                 )
 
-            from core.db.echo_sync_track import EchosyncMedia
+            from core.models import EchosyncMedia
 
             media = []
             if file_path and Path(file_path).exists():

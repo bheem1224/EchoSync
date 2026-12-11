@@ -161,6 +161,7 @@ class EchosyncArtist:
     sort_name: str | None = None
     musicbrainz_id: str | None = None
     artist_id: int | None = None
+    sync_id: str | None = None
     image_url: str | None = None
     parent_artist_id: int | None = None
 
@@ -171,6 +172,7 @@ class EchosyncArtist:
             "sort_name": self.sort_name,
             "musicbrainz_id": self.musicbrainz_id,
             "artist_id": self.artist_id,
+            "sync_id": self.sync_id,
             "image_url": self.image_url,
             "parent_artist_id": self.parent_artist_id,
         }
@@ -183,6 +185,7 @@ class EchosyncArtist:
             sort_name=data.get("sort_name"),
             musicbrainz_id=data.get("musicbrainz_id") or data.get("mbid"),
             artist_id=data.get("artist_id") or data.get("id"),
+            sync_id=data.get("sync_id"),
             image_url=data.get("image_url"),
             parent_artist_id=data.get("parent_artist_id"),
         )
@@ -195,6 +198,7 @@ class EchosyncArtist:
             sort_name=getattr(artist, "sort_name", None),
             musicbrainz_id=getattr(artist, "musicbrainz_id", None),
             artist_id=getattr(artist, "id", None),
+            sync_id=getattr(artist, "sync_id", None),
             image_url=getattr(artist, "image_url", None),
             parent_artist_id=getattr(artist, "parent_artist_id", None),
         )
@@ -209,6 +213,7 @@ class EchosyncAlbum:
     artist_name: str = ""
     artist_id: int | None = None
     album_id: int | None = None
+    sync_id: str | None = None
     release_date: date | None = None
     original_release_date: date | None = None
     release_group_id: str | None = None
@@ -224,6 +229,7 @@ class EchosyncAlbum:
             "artist_name": self.artist_name,
             "artist_id": self.artist_id,
             "album_id": self.album_id,
+            "sync_id": self.sync_id,
             "release_date": self.release_date.isoformat() if self.release_date else None,
             "original_release_date": (
                 self.original_release_date.isoformat() if self.original_release_date else None
@@ -247,6 +253,7 @@ class EchosyncAlbum:
             artist_name=str(data.get("artist_name") or data.get("artist") or ""),
             artist_id=data.get("artist_id"),
             album_id=data.get("album_id") or data.get("id"),
+            sync_id=data.get("sync_id"),
             release_date=_parse_date(data.get("release_date")),
             original_release_date=_parse_date(data.get("original_release_date")),
             release_group_id=data.get("release_group_id"),
@@ -277,6 +284,7 @@ class EchosyncAlbum:
             artist_name=getattr(artist_obj, "name", "") or "",
             artist_id=getattr(album, "artist_id", None),
             album_id=getattr(album, "id", None),
+            sync_id=getattr(album, "sync_id", None),
             release_date=_parse_date(getattr(album, "release_date", None)),
             original_release_date=_parse_date(getattr(album, "original_release_date", None)),
             release_group_id=getattr(album, "release_group_id", None),

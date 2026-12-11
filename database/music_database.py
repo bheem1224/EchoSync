@@ -55,9 +55,18 @@ class ReleaseType(str, Enum):
     STANDALONE = "standalone"
 
 
-def generate_nanoid(size=8) -> str:
+def generate_nanoid(size: int = 8, prefix: str = "") -> str:
     alphabet = string.ascii_letters + string.digits
-    return "".join(secrets.choice(alphabet) for _ in range(size))
+    token = "".join(secrets.choice(alphabet) for _ in range(size))
+    return f"{prefix}{token}" if prefix else token
+
+
+def generate_artist_sync_id() -> str:
+    return generate_nanoid(size=8, prefix="art_")
+
+
+def generate_album_sync_id() -> str:
+    return generate_nanoid(size=8, prefix="alb_")
 
 
 def _safe_parse_date(release_date) -> date:
@@ -118,6 +127,9 @@ class Artist(Base):
     __tablename__ = "artists"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    sync_id: Mapped[str] = mapped_column(
+        String, unique=True, index=True, nullable=False, default=generate_artist_sync_id
+    )
     name: Mapped[str] = mapped_column(String, nullable=False, index=True)
     normalized_name: Mapped[str] = mapped_column(String, index=True, server_default="")
     sort_name: Mapped[str | None] = mapped_column(String)
@@ -154,6 +166,9 @@ class Album(Base):
     __tablename__ = "albums"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    sync_id: Mapped[str] = mapped_column(
+        String, unique=True, index=True, nullable=False, default=generate_album_sync_id
+    )
     title: Mapped[str] = mapped_column(String, nullable=False, index=True)
     normalized_title: Mapped[str] = mapped_column(String, index=True, server_default="")
     artist_id: Mapped[int] = mapped_column(ForeignKey("artists.id", ondelete="CASCADE"), nullable=False)
@@ -197,6 +212,9 @@ class Track(Base):
     __tablename__ = "tracks"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    sync_id: Mapped[str] = mapped_column(
+        String, unique=True, index=True, nullable=False, default=generate_album_sync_id
+    )
     title: Mapped[str] = mapped_column(String, nullable=False, index=True)
     normalized_title: Mapped[str] = mapped_column(String, index=True, server_default="")
     sort_title: Mapped[str | None] = mapped_column(String)
@@ -1210,7 +1228,7 @@ class MusicDatabase:
                 query = query.filter(artist_filter)
             tracks = query.limit(limit).all()
             for t in tracks:
-                from core.db.echo_sync_track import EchosyncTrack
+                from core.models import EchosyncTrack
 
                 results.append(
                     EchosyncTrack(
@@ -1257,7 +1275,7 @@ class MusicDatabase:
         with self.session_scope() as session:
             tracks = session.query(Track).join(Artist).join(Album, isouter=True).filter(or_(*filters)).all()
             for t in tracks:
-                from core.db.echo_sync_track import EchosyncTrack
+                from core.models import EchosyncTrack
 
                 results.append(
                     EchosyncTrack(

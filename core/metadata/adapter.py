@@ -7,7 +7,7 @@ from core.matching_engine.track_parser import (
     decompose_artists,
     sanitize_soundtrack_title,
 )
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 
 logger = logging.getLogger(__name__)
 

@@ -557,6 +557,9 @@ class PluginLoader:
     """
 
     _load_lock = threading.Lock()
+    _recovery_lock = threading.Lock()
+    _recovery_state: dict[int, dict[str, Any]] = {}
+    _recovering_ids: set[int] = set()
 
     def __init__(self, app_root: Path, main_app=None):
         self.app_root = Path(app_root)
@@ -667,6 +670,12 @@ class PluginLoader:
 
             importlib.invalidate_caches()
             PluginRegistry.unregister(plugin_id)
+            try:
+                from core.event_bus import event_bus
+
+                event_bus.publish_lightweight({"event": "PLUGIN_UNLOADED", "plugin_id": int(plugin_id)})
+            except Exception:
+                pass
         except Exception as e:
             logger.error(f"Failed during memory purge during unload: {e}")
 
@@ -876,7 +885,18 @@ class PluginLoader:
             from core.task_manager import PluginLifecycleState, plugin_state_manager
 
             plugin_state_manager.set_state(clean_ns, PluginLifecycleState.READY, "Hot reload successful")
+            with self._recovery_lock:
+                self._recovery_state.pop(plugin_id, None)
+            try:
+                from core.event_bus import event_bus
+
+                event_bus.publish_lightweight(
+                    {"event": "PLUGIN_RELOADED", "plugin_id": int(plugin_id), "name": clean_ns}
+                )
+            except Exception:
+                pass
             logger.info(f"✅ Successfully live-swapped: {plugin_id}")
+            return True
         except Exception as e:
             try:
                 from core.task_manager import (
@@ -1899,20 +1919,126 @@ class PluginLoader:
             except Exception as e:
                 logger.error("An error occurred during framework execution.")
                 logger.error(f"Raw exception data: {e}", exc_info=True)
-                # Auto-disable on fatal load error
                 try:
-                    from database import execute_write_sql
-                    from database.config_database import get_config_database
+                    from core.task_manager.models import PluginLifecycleState
+                    from core.task_manager.plugin_state import plugin_state_manager
 
-                    db = get_config_database()
-                    execute_write_sql(
-                        str(db.database_path),
-                        "UPDATE services SET is_active = 0 WHERE plugin_id = ?",
-                        (plugin_id,),
+                    plugin_state_manager.set_state(
+                        clean_ns, PluginLifecycleState.ERROR, f"Plugin load failed: {e}"
                     )
                 except Exception:
                     pass
                 return False
+
+    def recover_unloaded_plugins(self) -> dict[str, Any]:
+        """Detect enabled plugins missing from PluginRegistry or in ERROR state and reload them with backoff."""
+        import time as _time
+
+        from core.task_manager.models import PluginLifecycleState
+        from core.task_manager.plugin_state import plugin_state_manager
+        from database.config_database import get_config_database
+
+        db = get_config_database()
+        disabled = config_manager.get_disabled_plugins() or []
+        disabled_ids: set[int] = set()
+        for d in disabled:
+            d_str = str(d).strip()
+            if not d_str:
+                continue
+            if d_str.isdigit():
+                disabled_ids.add(int(d_str))
+            else:
+                disabled_ids.add(compute_plugin_crc32(d_str.lower()))
+
+        rows = []
+        try:
+            with db._get_connection() as conn:
+                c = conn.cursor()
+                c.execute(
+                    "SELECT plugin_id, name, absolute_install_path, is_active FROM services "
+                    "WHERE plugin_id IS NOT NULL AND LOWER(name) != 'system'"
+                )
+                rows = c.fetchall()
+        except Exception as exc:
+            logger.debug(f"Plugin recovery scan skipped (DB read error): {exc}")
+            return {"checked": 0, "recovered": [], "failed": [], "skipped_backoff": []}
+
+        now = _time.monotonic()
+        recovered: list[int] = []
+        failed: list[int] = []
+        skipped_backoff: list[int] = []
+
+        for row in rows:
+            pid = row["plugin_id"]
+            name = row["name"]
+            install_path = row["absolute_install_path"]
+            if not pid or not install_path:
+                continue
+            pid_int = int(pid)
+            if pid_int in disabled_ids or str(name).lower() in [str(d).lower() for d in disabled]:
+                continue
+            if not Path(str(install_path)).exists():
+                continue
+
+            in_registry = PluginRegistry.get_plugin_class(pid_int) is not None
+            in_error = plugin_state_manager.get_state(name).state == PluginLifecycleState.ERROR
+            if in_registry and not in_error:
+                continue
+
+            with self._recovery_lock:
+                if pid_int in self._recovering_ids:
+                    continue
+                state = self._recovery_state.get(pid_int, {"attempts": 0, "next_retry_ts": 0.0})
+                if state["attempts"] >= 5 or now < state["next_retry_ts"]:
+                    skipped_backoff.append(pid_int)
+                    continue
+                self._recovering_ids.add(pid_int)
+
+            try:
+                logger.warning(
+                    f"Plugin recovery watchdog attempting reload for {name} (plugin_id={pid_int}, "
+                    f"in_registry={in_registry}, in_error={in_error})"
+                )
+                ok = self.reload_plugin(pid_int, absolute_install_path=str(install_path))
+                if ok is False:
+                    raise RuntimeError("reload_plugin returned False")
+                with self._recovery_lock:
+                    self._recovery_state.pop(pid_int, None)
+                try:
+                    from database import execute_write_sql
+
+                    execute_write_sql(
+                        str(db.database_path),
+                        "UPDATE services SET is_active = 1 WHERE plugin_id = ?",
+                        (pid_int,),
+                    )
+                except Exception:
+                    pass
+                recovered.append(pid_int)
+                logger.info(f"Plugin recovery watchdog restored {name} (plugin_id={pid_int})")
+            except Exception as rec_err:
+                with self._recovery_lock:
+                    prev = self._recovery_state.get(pid_int, {"attempts": 0})
+                    attempts = int(prev["attempts"]) + 1
+                    delay = min(300.0, 30.0 * (2 ** (attempts - 1)))
+                    self._recovery_state[pid_int] = {
+                        "attempts": attempts,
+                        "next_retry_ts": _time.monotonic() + delay,
+                    }
+                failed.append(pid_int)
+                logger.warning(
+                    f"Plugin recovery attempt {attempts}/5 failed for {name} (plugin_id={pid_int}): {rec_err}"
+                )
+            finally:
+                with self._recovery_lock:
+                    self._recovering_ids.discard(pid_int)
+
+        return {
+            "checked": len(rows),
+            "recovered": recovered,
+            "failed": failed,
+            "skipped_backoff": skipped_backoff,
+        }
 
     def get_all_blueprints(self) -> list[Blueprint]:
         return self.loaded_blueprints
@@ -2093,6 +2219,7 @@ def get_all_plugins() -> list:
                 "version": row["version"] or "Unknown",
                 "abs_path": row["absolute_install_path"],
                 "enabled": bool(row["is_active"]),
+                "backend_loaded": plugin_cls is not None,
                 "capabilities": caps,
                 "beta_opt_in": channel_preference,
                 "channel_preference": channel_preference,
@@ -2377,7 +2504,53 @@ class PluginRegistry:
 
         plugin_cls = cls.get_plugin_class(plugin_id)
         if not plugin_cls:
-            raise ValueError(f"Plugin ID '{plugin_id}' not registered")
+            # Cooldown-guarded lazy self-healing if an enabled plugin crashed/unloaded
+            import time as _time
+
+            with PluginLoader._recovery_lock:
+                rec_state = PluginLoader._recovery_state.get(plugin_id, {"attempts": 0, "next_retry_ts": 0.0})
+                can_try = (
+                    plugin_id not in PluginLoader._recovering_ids
+                    and rec_state.get("attempts", 0) < 5
+                    and _time.monotonic() >= rec_state.get("next_retry_ts", 0.0)
+                )
+                if can_try:
+                    PluginLoader._recovering_ids.add(plugin_id)
+            if can_try:
+                try:
+                    from database.config_database import get_config_database
+
+                    db = get_config_database()
+                    install_path = None
+                    with db._get_connection() as conn:
+                        row = conn.execute(
+                            "SELECT absolute_install_path FROM services WHERE plugin_id=? AND LOWER(name) != 'system'",
+                            (plugin_id,),
+                        ).fetchone()
+                        if row:
+                            install_path = row["absolute_install_path"]
+                    if install_path and Path(str(install_path)).exists():
+                        app_root = Path(__file__).resolve().parents[2]
+                        loader = PluginLoader(app_root, main_app=getattr(cls, "_main_app", None))
+                        loader.reload_plugin(plugin_id, absolute_install_path=str(install_path))
+                        with PluginLoader._recovery_lock:
+                            PluginLoader._recovery_state.pop(plugin_id, None)
+                except Exception as rec_err:
+                    with PluginLoader._recovery_lock:
+                        prev = PluginLoader._recovery_state.get(plugin_id, {"attempts": 0})
+                        attempts = int(prev["attempts"]) + 1
+                        PluginLoader._recovery_state[plugin_id] = {
+                            "attempts": attempts,
+                            "next_retry_ts": _time.monotonic() + min(300.0, 30.0 * (2 ** (attempts - 1))),
+                        }
+                    logger.debug(f"On-demand recovery failed for plugin {plugin_id}: {rec_err}")
+                finally:
+                    with PluginLoader._recovery_lock:
+                        PluginLoader._recovering_ids.discard(plugin_id)
+
+            plugin_cls = cls.get_plugin_class(plugin_id)
+            if not plugin_cls:
+                raise ValueError(f"Plugin ID '{plugin_id}' not registered")
 
         instance = plugin_cls(*args, **kwargs)
 

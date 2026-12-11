@@ -2120,6 +2120,50 @@ class _PluginModelFacade:
         return PlaybackHistory
 
 
+class _TelemetrySDKFacade:
+    """Outbound SSE telemetry bridge for plugins, tagged with canonical 32-bit plugin_id."""
+
+    _MAX_PAYLOAD_BYTES = 32 * 1024
+
+    def __init__(self, plugin_name: str):
+        from core.nexus_framework.plugin_loader import generate_plugin_id
+
+        self._plugin_name = str(plugin_name or "unknown")
+        self.plugin_id = generate_plugin_id(self._plugin_name) & 0xFFFFFFFF
+
+    def emit(self, event: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Publish a lightweight plugin telemetry event onto the unified SSE stream."""
+        import json
+
+        if not isinstance(event, str) or not event.strip():
+            raise ValueError("Telemetry event name must be a non-empty string.")
+        if payload is not None and not isinstance(payload, dict):
+            raise TypeError("Telemetry payload must be a dict or None.")
+
+        clean_payload = payload or {}
+        try:
+            encoded = json.dumps(clean_payload, default=str).encode("utf-8")
+        except Exception as exc:
+            raise ValueError(f"Telemetry payload is not JSON serializable: {exc}") from exc
+
+        if len(encoded) > self._MAX_PAYLOAD_BYTES:
+            raise ValueError(
+                f"Telemetry payload exceeds max size ({len(encoded)} > {self._MAX_PAYLOAD_BYTES} bytes)."
+            )
+
+        envelope = {
+            "event": "PLUGIN_TELEMETRY",
+            "plugin_id": self.plugin_id,
+            "plugin_name": self._plugin_name,
+            "telemetry_event": event.strip(),
+            "payload": clean_payload,
+        }
+        from core.event_bus import event_bus
+
+        event_bus.publish_lightweight(dict(envelope))
+        return envelope
+
+
 class _SDK:
     def __init__(self):
         self._accounts = _AccountsSDKFacade()
@@ -2183,6 +2227,10 @@ class _SDK:
     @property
     def oauth(self) -> _OAuthSDKFacade:
         return _OAuthSDKFacade(self._get_plugin_id())
+
+    @property
+    def telemetry(self) -> _TelemetrySDKFacade:
+        return _TelemetrySDKFacade(self._get_plugin_id())
 
     def _get_plugin_id(self) -> str:
         frame = inspect.currentframe()

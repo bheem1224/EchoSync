@@ -18,7 +18,7 @@ import re
 from typing import Any
 
 from core.caching.plugin_cache import plugin_cache
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.tiered_logger import get_logger
 
 logger = get_logger("isrc_lookup")

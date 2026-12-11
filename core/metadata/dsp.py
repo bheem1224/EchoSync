@@ -1,6 +1,6 @@
 from pathlib import Path
 from typing import Any
-from core.db.echo_sync_track import EchosyncTrack, EchosyncMedia
+from core.models import EchosyncTrack, EchosyncMedia
 from core.matching_engine.fingerprinting import FingerprintGenerator
 from core.tiered_logger import get_logger
 
@@ -156,6 +156,7 @@ def probe_physical_audio(
                 duration_ms = 0
 
     chromaprint = existing_chromaprint
+    audio_analysis: dict[str, Any] | None = None
 
     if chromaprint and len(chromaprint) > 4000:
         logger.warning(
@@ -166,6 +167,9 @@ def probe_physical_audio(
             file_path.name,
         )
         chromaprint = None
+
+    ext_lower = file_path.suffix.lower().lstrip(".")
+    is_lossless_pcm = ext_lower in {"flac", "wav", "alac", "aiff"}
 
     if not chromaprint:
         if channels > 2:
@@ -179,13 +183,57 @@ def probe_physical_audio(
             try:
                 import echosync_core
 
-                res_fp = echosync_core.fingerprint_and_hash_audio(str(file_path), False)
-                if isinstance(res_fp, tuple) and len(res_fp) >= 2:
-                    chromaprint = res_fp[0]
-                    if duration_ms <= 0 and res_fp[1]:
-                        duration_ms = round(float(res_fp[1]) * 1000)
-                elif isinstance(res_fp, str):
-                    chromaprint = res_fp
+                if ext_lower not in {"dsf", "dff", "dsd"} and hasattr(echosync_core, "analyze_and_fingerprint_audio"):
+                    try:
+                        analysis = echosync_core.analyze_and_fingerprint_audio(
+                            str(file_path), True, is_lossless_pcm
+                        )
+                        if isinstance(analysis, dict):
+                            chromaprint = analysis.get("fingerprint") or None
+                            if duration_ms <= 0 and analysis.get("duration_seconds"):
+                                duration_ms = round(float(analysis["duration_seconds"]) * 1000)
+                            audio_analysis = {
+                                "is_fake_lossless": bool(analysis.get("is_fake_lossless")),
+                                "estimated_cutoff_hz": float(analysis.get("estimated_cutoff_hz") or 0.0),
+                                "high_freq_drop_db": float(analysis.get("high_freq_drop_db") or 0.0),
+                                "has_interior_silence_dropout": bool(analysis.get("has_interior_silence_dropout")),
+                                "max_interior_silence_ms": int(analysis.get("max_interior_silence_ms") or 0),
+                                "decode_error_count": int(analysis.get("decode_error_count") or 0),
+                                "is_corrupt": bool(analysis.get("is_corrupt")),
+                                "active_duration_ms": int(analysis.get("active_duration_ms") or 0),
+                                "pcm_hash": analysis.get("pcm_hash"),
+                            }
+                    except ValueError as decode_err:
+                        logger.warning(
+                            "%s Single-pass PCM decode failed for %s: %s",
+                            log_prefix,
+                            file_path.name,
+                            decode_err,
+                        )
+                        try:
+                            fp_fallback, fp_dur = FingerprintGenerator.generate_with_duration(str(file_path))
+                            if fp_fallback:
+                                chromaprint = fp_fallback
+                                if fp_dur and (duration_ms <= 0):
+                                    duration_ms = round(float(fp_dur) * 1000)
+                        except Exception:
+                            pass
+                        if not chromaprint:
+                            audio_analysis = {
+                                "is_corrupt": True,
+                                "decode_error_count": 1,
+                                "is_fake_lossless": False,
+                                "has_interior_silence_dropout": False,
+                                "error": str(decode_err),
+                            }
+                else:
+                    res_fp = echosync_core.fingerprint_and_hash_audio(str(file_path), False)
+                    if isinstance(res_fp, tuple) and len(res_fp) >= 2:
+                        chromaprint = res_fp[0]
+                        if duration_ms <= 0 and res_fp[1]:
+                            duration_ms = round(float(res_fp[1]) * 1000)
+                    elif isinstance(res_fp, str):
+                        chromaprint = res_fp
             except Exception:
                 try:
                     chromaprint, fp_dur = FingerprintGenerator.generate_with_duration(str(file_path))
@@ -203,9 +251,16 @@ def probe_physical_audio(
     from dataclasses import replace
 
     track = _tags_to_echosync_track(file_path, raw_tags, duration_ms=duration_ms, chromaprint=chromaprint)
+    extra_meta = dict(track.extra_metadata or {})
+    if audio_analysis is not None:
+        extra_meta["audio_analysis"] = audio_analysis
     if track.media:
         updated_media = [replace(track.media[0], channels=channels), *track.media[1:]]
-        track = replace(track, media=updated_media)
+        track = replace(track, media=updated_media, extra_metadata=extra_meta)
     else:
-        track = replace(track, media=[EchosyncMedia(file_path=str(file_path), channels=channels)])
+        track = replace(
+            track,
+            media=[EchosyncMedia(file_path=str(file_path), channels=channels)],
+            extra_metadata=extra_meta,
+        )
     return track

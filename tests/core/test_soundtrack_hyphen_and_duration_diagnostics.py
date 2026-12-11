@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import echosync_core
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.matching_engine.fingerprinting import FingerprintGenerator
 from core.matching_engine.matching_engine import WeightedMatchingEngine
 from core.matching_engine.scoring_profile import ExactSyncProfile

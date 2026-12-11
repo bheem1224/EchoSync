@@ -4,7 +4,7 @@ from typing import Any
 from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 
-from core.db.echo_sync_track import EchosyncMedia, EchosyncTrack
+from core.models import EchosyncMedia, EchosyncTrack
 from core.settings import config_manager
 from core.task_manager import db_write_lease
 from core.tiered_logger import get_logger

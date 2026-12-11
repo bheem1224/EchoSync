@@ -16,7 +16,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.matching_engine.fingerprinting import FingerprintGenerator
 from core.matching_engine.matching_engine import WeightedMatchingEngine
 from core.matching_engine.scoring_profile import PROFILE_EXACT_SYNC
@@ -100,7 +100,7 @@ def _create_resolved_track(
     request: Any = None,
     edition: Any = _UNSET,
 ) -> EchosyncTrack:
-    from core.db.echo_sync_track import EchosyncMedia, classify_version_type
+    from core.models import EchosyncMedia, classify_version_type
     from core.matching_engine.track_parser import (
         decompose_artists,
         extract_version_descriptors,
@@ -573,6 +573,12 @@ class MetadataResolutionEngine:
             and request._diagnostics
         ):
             updates["diagnostics"] = list(request._diagnostics)
+        cached_audio_analysis = getattr(request, "_audio_analysis", None)
+        if cached_audio_analysis is not None:
+            existing_extra = dict(getattr(result, "extra_metadata", None) or {})
+            if "audio_analysis" not in existing_extra:
+                existing_extra["audio_analysis"] = cached_audio_analysis
+                updates["extra_metadata"] = existing_extra
         if updates:
             result = replace(result, **updates)
         return result
@@ -650,6 +656,9 @@ class MetadataResolutionEngine:
         duration_ms = baseline_track.duration_ms or duration_ms
         if chromaprint:
             request.chromaprint = chromaprint
+        baseline_extra = getattr(baseline_track, "extra_metadata", None) or {}
+        if isinstance(baseline_extra, dict) and "audio_analysis" in baseline_extra:
+            request._audio_analysis = baseline_extra["audio_analysis"]
 
         _add_diagnostic(
             request,
@@ -856,6 +865,45 @@ class MetadataResolutionEngine:
         # If forced, we explicitly mark signature_valid as False so we don't bypass trust gates
         if force_mode:
             signature_valid = False
+
+        # ── Stage 1.5: Authoritative User Override Cache (working.db) ────────
+        if chromaprint and not force_mode and not request.ignore_cache and enabled_stages is None:
+            try:
+                from database.working_database import get_working_database
+
+                dur_sec = int(round(duration_ms / 1000.0)) if duration_ms and duration_ms > 0 else None
+                override = get_working_database().find_user_override(chromaprint, dur_sec)
+                if override:
+                    logger.info(
+                        "[resolution_engine] Stage 1.5 HIT (user_overrides_cache): '%s' - '%s'",
+                        override.get("artist"),
+                        override.get("title"),
+                    )
+                    _add_diagnostic(
+                        request,
+                        "Stage 1.5: User Override Cache",
+                        "hit",
+                        f"Matched authoritative user override: {override.get('artist')} - {override.get('title')}",
+                        {"source": override.get("source", "manual_review")},
+                    )
+                    return _create_resolved_track(
+                        media_id=request.media_id,
+                        sync_id=request.sync_id,
+                        title=override["title"],
+                        artist=override["artist"],
+                        album=override.get("album"),
+                        edition=override.get("edition"),
+                        musicbrainz_track_id=override.get("musicbrainz_id"),
+                        musicbrainz_release_id=override.get("mb_release_id"),
+                        isrc=override.get("isrc"),
+                        chromaprint=chromaprint,
+                        duration_ms=duration_ms,
+                        confidence_score=1.0,
+                        resolution_method="user_override",
+                        request=request,
+                    )
+            except Exception as ov_err:
+                logger.debug("[resolution_engine] User override lookup skipped: %s", ov_err)
 
         # ── Fast-Path: Embedded MusicBrainz ID in Tags ─────────────────────────
         embedded_mbid = (

@@ -1,4 +1,4 @@
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.enums import Capability
 from core.nexus_framework.plugin_loader import PluginRegistry
 from plugins.EchoSync.musicbrainz.client import MusicBrainzClient

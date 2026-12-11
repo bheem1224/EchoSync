@@ -1,6 +1,6 @@
 import { writable } from 'svelte/store';
 import apiClient from '../api/client';
-import { API_BASE_URL } from '../api/client';
+import { telemetryStream } from './telemetryStream';
 
 const initialQueueState = {
   running_jobs: [],
@@ -17,59 +17,26 @@ const initialQueueState = {
 
 function createTaskManagerStore() {
   const { subscribe, set, update } = writable(initialQueueState);
-  let eventSource = null;
-  let reconnectTimer = null;
-  let reconnectDelay = 2000; // start at 2s, cap at 30s
+  let unsubscribeQueue = null;
 
-  function connect(streamUrl = `${API_BASE_URL}/system/jobs/stream`) {
+  function connect() {
     disconnect();
 
-    try {
-      eventSource = new EventSource(streamUrl, { withCredentials: true });
-
-      // Plain `data:` frames (no named event type)
-      eventSource.onmessage = (event) => {
-        reconnectDelay = 2000; // reset backoff on successful message
-        try {
-          const payload = JSON.parse(event.data);
-          update((state) => ({
-            ...state,
-            running_jobs: payload.running_jobs || [],
-            pending_jobs: payload.pending_jobs || [],
-            blocked_jobs: payload.blocked_jobs || [],
-            stats: payload.stats || { total: 0, running: 0, pending: 0, blocked: 0 }
-          }));
-        } catch (err) {
-          console.error('Error parsing queue stream SSE event:', err);
-        }
-      };
-
-      // Named event type (legacy compatibility)
-      eventSource.addEventListener('queue_update', (event) => {
-        eventSource.onmessage(event);
-      });
-
-      eventSource.onerror = () => {
-        disconnect();
-        // Exponential backoff reconnect
-        reconnectTimer = setTimeout(() => {
-          reconnectDelay = Math.min(reconnectDelay * 1.5, 30000);
-          connect(streamUrl);
-        }, reconnectDelay);
-      };
-    } catch (err) {
-      console.error('Failed to connect TaskManager SSE:', err);
-    }
+    unsubscribeQueue = telemetryStream.subscribeEvent('task_queue_update', (payload) => {
+      update((state) => ({
+        ...state,
+        running_jobs: payload.running_jobs || [],
+        pending_jobs: payload.pending_jobs || [],
+        blocked_jobs: payload.blocked_jobs || [],
+        stats: payload.stats || { total: 0, running: 0, pending: 0, blocked: 0 }
+      }));
+    });
   }
 
   function disconnect() {
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    if (eventSource) {
-      eventSource.close();
-      eventSource = null;
+    if (unsubscribeQueue) {
+      unsubscribeQueue();
+      unsubscribeQueue = null;
     }
   }
 
@@ -109,4 +76,3 @@ function createTaskManagerStore() {
 }
 
 export const taskManager = createTaskManagerStore();
-

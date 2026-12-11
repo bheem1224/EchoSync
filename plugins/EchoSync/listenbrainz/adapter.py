@@ -7,7 +7,7 @@ recording entries, and enriches with MusicBrainz recording IDs.
 Adapters NEVER own data; all operations go through MusicDatabase.
 """
 
-from core.db.echo_sync_track import EchosyncTrack as Track
+from core.models import EchosyncTrack as Track
 from core.tiered_logger import get_logger
 
 # (removed get_music_database import)

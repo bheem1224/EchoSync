@@ -1162,6 +1162,70 @@ def cleanup_orphaned_plugin_databases():
                 logger.error(f"Sweeper failed to remove orphaned database {db_file.name}: {e}")
 
 
+def register_config_rolling_backup_job(interval_seconds: int = 86400, enabled: bool = True):
+    """Register periodic 3-file rolling backup job for config.db."""
+
+    def run_config_rolling_backup(**kwargs):
+        from core.backup_manager import BackupManager
+
+        manager = BackupManager()
+        backup_path = manager.create_config_rolling_backup(max_retention=3)
+        logger.info(f"Rolling config.db backup created: {backup_path}")
+
+    job_queue.register_job(
+        name="config_rolling_backup",
+        func=run_config_rolling_backup,
+        interval_seconds=interval_seconds,
+        category=TaskCategory.GENERAL,
+        enabled=enabled,
+    )
+
+
+def register_database_vacuum_job(interval_seconds: int = 2592000, enabled: bool = True):
+    """Register monthly SQLite VACUUM job for config.db and working.db."""
+
+    def run_database_vacuum(**kwargs):
+        from core.backup_manager import BackupManager
+
+        manager = BackupManager()
+        results = manager.vacuum_databases()
+        logger.info(f"Monthly database VACUUM finished: {results}")
+
+    job_queue.register_job(
+        name="database_vacuum",
+        func=run_database_vacuum,
+        interval_seconds=interval_seconds,
+        category=TaskCategory.DATABASE_WRITE_HEAVY,
+        enabled=enabled,
+    )
+
+
+def register_plugin_recovery_watchdog_job(interval_seconds: int = 60, enabled: bool = True):
+    """Register periodic watchdog that reloads crashed/unloaded enabled plugins with backoff."""
+
+    def run_plugin_recovery_watchdog(**kwargs):
+        from pathlib import Path
+
+        from core.nexus_framework.plugin_loader import PluginLoader, PluginRegistry
+
+        app_root = Path(__file__).resolve().parents[2]
+        loader = PluginLoader(app_root, main_app=getattr(PluginRegistry, "_main_app", None))
+        result = loader.recover_unloaded_plugins()
+        if result.get("recovered") or result.get("failed"):
+            logger.info(f"Plugin recovery watchdog cycle: {result}")
+
+    job_queue.register_job(
+        name="plugin_recovery_watchdog",
+        func=run_plugin_recovery_watchdog,
+        interval_seconds=interval_seconds,
+        start_after=30,
+        category=TaskCategory.GENERAL,
+        enabled=enabled,
+        tags=["system", "plugins", "recovery"],
+        max_retries=1,
+    )
+
+
 def register_all_system_jobs():
     """
     Register all system jobs with the global job_queue.
@@ -1204,6 +1268,15 @@ def register_all_system_jobs():
         # 12-hour plugin update check
         cleanup_orphaned_plugin_databases()
         register_plugin_update_check_job(interval_seconds=43200, enabled=True)
+
+        # Daily 3-file rolling backup for config.db
+        register_config_rolling_backup_job(interval_seconds=86400, enabled=True)
+
+        # Monthly SQLite VACUUM for config.db and working.db
+        register_database_vacuum_job(interval_seconds=2592000, enabled=True)
+
+        # 60s plugin crash recovery watchdog
+        register_plugin_recovery_watchdog_job(interval_seconds=60, enabled=True)
 
         # Ad-hoc / manual system job for physical library reorganization
         from core.jobs.reorganize_library_job import register_reorganize_library_job

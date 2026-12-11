@@ -1,7 +1,7 @@
 from typing import Any
 
 from core.caching.plugin_cache import plugin_cache
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.nexus_framework.plugin_SDK import (
     MetadataRichness,
     PlaylistSupport,

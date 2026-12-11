@@ -7,7 +7,6 @@ import time
 from collections import deque
 from pathlib import Path
 
-import psutil
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
@@ -193,28 +192,9 @@ async def restore_system_backup(request: Request):
 def system_stats():
     """System resource usage statistics, distinguishing app vs system."""
     try:
-        import os
+        from core.task_manager.telemetry_sampler import get_telemetry_sampler
 
-        # Total system stats
-        sys_mem = psutil.virtual_memory()
-        # Get system CPU first (non-blocking)
-        sys_cpu = psutil.cpu_percent(interval=None)
-
-        # App-specific stats
-        process = psutil.Process(os.getpid())
-        app_mem = process.memory_info().rss
-        # Get app CPU (non-blocking)
-        app_cpu = process.cpu_percent(interval=None)
-
-        return {
-            "memory": {
-                "total": sys_mem.total,
-                "available": sys_mem.available,
-                "percent": sys_mem.percent,
-                "app_rss": app_mem,
-            },
-            "cpu": {"system": sys_cpu, "app": app_cpu},
-        }
+        return get_telemetry_sampler().get_stats()
     except Exception as e:
         logger.error(f"Error getting system stats: {e}")
         return {"error": "Failed to get stats"}
@@ -328,6 +308,7 @@ _SETTINGS_ALLOWLIST: frozenset = frozenset(
         "active_matching_engine",
         "account_mapping",
         "custom_ui_path",
+        "import.integrity_triage_policy",
     }
 )
 

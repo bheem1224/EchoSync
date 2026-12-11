@@ -24,7 +24,7 @@ from typing import Any
 
 from core.database.models.working import DownloadIntent, DownloadStatus
 from core.database.repositories.download_repo import DownloadRepository
-from core.db.echo_sync_track import EchosyncTrack
+from core.models import EchosyncTrack
 from core.enums import Capability, TaskCategory, TaskPriority
 from core.hook_manager import hook_manager
 from core.matching_engine.matching_engine import WeightedMatchingEngine
@@ -163,11 +163,37 @@ class DownloadManager:
         self._active_search_ids: set[int] = set()
         # In-memory set of (download_id, transfer_id) pairs that already received 1 transient-error retry
         self._same_candidate_retried: set[tuple[int, str]] = set()
+        # Thread-safe non-blocking guard for _process_queued_items across ephemeral asyncio.run() loops
+        self._processing_queue_thread_lock = threading.Lock()
+        self._queue_batch_size: int = 30
+        self._provider_backoff_until: float = 0.0
 
         from core.event_bus import event_bus
 
         event_bus.subscribe("DOWNLOAD_INTENT", self._on_download_intent)
         event_bus.subscribe("TRACK_IMPORTED", self._on_track_imported)
+        event_bus.subscribe("PLUGIN_UNLOADED", self._on_plugin_lifecycle_event)
+        event_bus.subscribe("PLUGIN_RELOADED", self._on_plugin_lifecycle_event)
+
+    def invalidate_provider_cache(self, plugin_id: int | str | None = None) -> None:
+        """Evict cached provider instances when a plugin reloads, crashes, or unloads."""
+        if not hasattr(self, "_active_providers"):
+            return
+        if plugin_id is None:
+            self._active_providers.clear()
+            return
+        try:
+            pid_int = int(plugin_id) if str(plugin_id).isdigit() else None
+        except Exception:
+            pid_int = None
+        if pid_int is not None:
+            self._active_providers.pop(pid_int, None)
+        else:
+            self._active_providers.pop(plugin_id, None)
+
+    def _on_plugin_lifecycle_event(self, payload: dict[str, Any]) -> None:
+        pid = payload.get("plugin_id") if isinstance(payload, dict) else None
+        self.invalidate_provider_cache(pid)
 
     @staticmethod
     def _instantiate_matching_engine(profile: Any) -> WeightedMatchingEngine:
@@ -710,10 +736,14 @@ class DownloadManager:
 
             logger.info(f"DownloadQueue provider search order: {sorted_names}")
 
-            # Instantiate providers in sorted order
+            # Instantiate providers in sorted order, evicting stale/unloaded classes
             instances = []
             for provider_id in sorted_names:
                 try:
+                    expected_cls = PluginRegistry.get_plugin_class(provider_id)
+                    cached = self._active_providers.get(provider_id)
+                    if cached is not None and (expected_cls is None or type(cached) is not expected_cls):
+                        self._active_providers.pop(provider_id, None)
                     if provider_id not in self._active_providers:
                         self._active_providers[provider_id] = PluginRegistry.create_instance(provider_id)
                     instances.append(self._active_providers[provider_id])
@@ -898,104 +928,137 @@ class DownloadManager:
                 await asyncio.sleep(10)  # Backoff on error
 
     async def _process_queued_items(self):
-        """Pick up queued items and attempt to find/start them using waterfall provider strategy"""
-        if not hasattr(self, "_processing_queue_lock") or self._processing_queue_lock is None:
-            self._processing_queue_lock = asyncio.Lock()
+        """Drain queued items in bounded batches using the waterfall provider strategy."""
+        if not hasattr(self, "_processing_queue_thread_lock") or self._processing_queue_thread_lock is None:
+            self._processing_queue_thread_lock = threading.Lock()
 
-        if self._processing_queue_lock.locked():
+        if not self._processing_queue_thread_lock.acquire(blocking=False):
             logger.debug("Queue processing already in progress; skipping duplicate run.")
             return
 
-        async with self._processing_queue_lock:
-            self._reclaim_orphaned_searching_items()
-            self._deduplicate_queue()
+        from core.nexus_framework.sdk.contracts import ProviderUnavailableError
 
-            # Fetch queued items from DB
-            queued_ids = []
-            with self.work_db.session_scope() as session:
-                # Get up to 30 actionable items (QUEUED or RETRYING) to enable concurrent searches
-                items = (
-                    session.query(DownloadQueue)
-                    .filter(
-                        DownloadQueue.status.in_(
-                            [DownloadStatus.QUEUED.value, DownloadStatus.RETRYING.value]
-                        )
-                    )
-                    .order_by(
-                        DownloadQueue.retry_count.asc().nullsfirst(),
-                        DownloadQueue.created_at.desc(),
-                    )
-                    .limit(30)
-                    .all()
-                )
+        try:
+            max_batches = 20
+            batch_limit = max(1, int(getattr(self, "_queue_batch_size", 30) or 30))
 
-                if items:
-                    logger.info(f"Found {len(items)} queued items for processing.")
+            for batch_num in range(max_batches):
+                if getattr(self, "_shutdown", False):
+                    break
+                try:
+                    from core.task_manager.supervisor import supervisor as _sup
 
-                for item in items:
-                    track_dict = item.echo_sync_track or {}
-                    artist = normalize_artist(track_dict.get("artist_name") or track_dict.get("artist") or "")
-                    title = normalize_title(track_dict.get("title") or track_dict.get("raw_title") or "")
-                    album = track_dict.get("album_title") or track_dict.get("album")
-                    duration = track_dict.get("duration") or track_dict.get("duration_ms")
+                    if _sup.is_current_task_cancelled():
+                        break
+                except Exception:
+                    pass
 
-                    # JIT check: if track already in library, mark completed and bypass search
-                    if (
-                        artist
-                        and title
-                        and self._track_exists_in_library(artist, title, album=album, duration=duration)
-                    ):
-                        logger.info(
-                            f"JIT Check: Track '{artist} - {title}' already exists in library. Transitioning status to 'completed'."
-                        )
-                        item.status = "completed"
-                        item.updated_at = utc_now()
-                        continue
+                self._reclaim_orphaned_searching_items()
+                self._deduplicate_queue()
 
-                    # Mark as processing so other workers (if any) don't grab it
-                    item.status = "searching"
-                    item.updated_at = utc_now()
-                    queued_ids.append(item.id)
-
-            if not queued_ids:
-                return
-
-            providers = self._get_active_download_providers()
-            if not providers:
-                logger.debug("Skipping queue processing: No active download providers.")
+                # Fetch next batch of queued items from DB
+                queued_ids: list[int] = []
                 with self.work_db.session_scope() as session:
-                    for qid in queued_ids:
-                        it = session.get(DownloadQueue, qid)
-                        if it and it.status == "searching":
-                            it.status = "queued"
-                return
+                    items = (
+                        session.query(DownloadQueue)
+                        .filter(
+                            DownloadQueue.status.in_(
+                                [DownloadStatus.QUEUED.value, DownloadStatus.RETRYING.value]
+                            )
+                        )
+                        .order_by(
+                            DownloadQueue.retry_count.asc().nullsfirst(),
+                            DownloadQueue.created_at.desc(),
+                        )
+                        .limit(batch_limit)
+                        .all()
+                    )
 
-            # Determine concurrency dynamically from active provider capabilities
-            if providers:
+                    if items:
+                        logger.info(f"Found {len(items)} queued items for processing (batch {batch_num + 1}).")
+
+                    for item in items:
+                        track_dict = item.echo_sync_track or {}
+                        artist = normalize_artist(track_dict.get("artist_name") or track_dict.get("artist") or "")
+                        title = normalize_title(track_dict.get("title") or track_dict.get("raw_title") or "")
+                        album = track_dict.get("album_title") or track_dict.get("album")
+                        duration = track_dict.get("duration") or track_dict.get("duration_ms")
+
+                        # JIT check: if track already in library, mark completed and bypass search
+                        if (
+                            artist
+                            and title
+                            and self._track_exists_in_library(artist, title, album=album, duration=duration)
+                        ):
+                            logger.info(
+                                f"JIT Check: Track '{artist} - {title}' already exists in library. Transitioning status to 'completed'."
+                            )
+                            item.status = "completed"
+                            item.updated_at = utc_now()
+                            continue
+
+                        # Mark as processing so other workers (if any) don't grab it
+                        item.status = "searching"
+                        item.updated_at = utc_now()
+                        queued_ids.append(item.id)
+
+                if not queued_ids:
+                    break
+
+                providers = self._get_active_download_providers()
+                if not providers:
+                    logger.debug("Skipping queue processing: No active download providers.")
+                    with self.work_db.session_scope() as session:
+                        for qid in queued_ids:
+                            it = session.get(DownloadQueue, qid)
+                            if it and str(it.status).upper() == DownloadStatus.SEARCHING.value:
+                                it.status = DownloadStatus.QUEUED.value
+                    break
+
+                # Determine concurrency dynamically from active provider capabilities
                 provider = providers[0]
                 concurrency = (
                     getattr(provider.capabilities, "max_concurrency", 3) if hasattr(provider, "capabilities") else 3
                 )
-            else:
-                concurrency = 3
-            semaphore = asyncio.Semaphore(concurrency)
+                semaphore = asyncio.Semaphore(concurrency)
 
-            async def _throttled_download(download_id):
-                async with semaphore:
-                    return await self._execute_waterfall_search_and_download(download_id, providers)
+                async def _throttled_download(download_id, _providers=providers, _sem=semaphore):
+                    async with _sem:
+                        return await self._execute_waterfall_search_and_download(download_id, _providers)
 
-            # Dispatch tasks via asyncio.gather with concurrency throttling
-            tasks = [asyncio.create_task(_throttled_download(did)) for did in queued_ids]
-
-            # Wait for all searches to complete
-            if tasks:
+                tasks = [asyncio.create_task(_throttled_download(did)) for did in queued_ids]
                 logger.info(
                     f"Started {len(tasks)} search tasks (throttled to {concurrency} concurrent) with {len(providers)} providers in waterfall priority order"
                 )
                 results = await asyncio.gather(*tasks, return_exceptions=True)
-                failed = sum(1 for r in results if isinstance(r, Exception))
+
+                unavailable_hits = [r for r in results if isinstance(r, ProviderUnavailableError)]
+                failed = sum(
+                    1 for r in results if isinstance(r, Exception) and not isinstance(r, ProviderUnavailableError)
+                )
                 if failed > 0:
                     logger.warning(f"Completed {len(tasks)} searches with {failed} errors")
+
+                if unavailable_hits:
+                    import time as _time
+
+                    self._provider_backoff_until = _time.monotonic() + 30.0
+                    logger.warning(
+                        f"Provider unavailable during batch ({unavailable_hits[0]}). "
+                        "Re-queuing unstarted items and pausing queue drain for 30s."
+                    )
+                    with self.work_db.session_scope() as session:
+                        for qid in queued_ids:
+                            it = session.get(DownloadQueue, qid)
+                            if it and str(it.status).upper() == DownloadStatus.SEARCHING.value:
+                                it.status = DownloadStatus.QUEUED.value
+                                it.updated_at = utc_now()
+                    break
+
+                # Reconcile active transfers between batches
+                await self._check_active_downloads()
+        finally:
+            self._processing_queue_thread_lock.release()
 
     async def _execute_waterfall_search_and_download(self, download_id: int, providers: list[PluginBase]):
         """
@@ -1341,6 +1404,10 @@ class DownloadManager:
                             **invoke_kwargs,
                         )
                     except Exception as e:
+                        from core.nexus_framework.sdk.contracts import ProviderUnavailableError
+
+                        if isinstance(e, ProviderUnavailableError):
+                            raise
                         diag_strategy_funnel.append(
                             {
                                 "strategy": strategy_name,
@@ -1771,6 +1838,21 @@ class DownloadManager:
                 pass
             raise
         except Exception as e:
+            from core.nexus_framework.sdk.contracts import ProviderUnavailableError
+
+            if isinstance(e, ProviderUnavailableError):
+                logger.warning(
+                    f"Provider unavailable for download {download_id} ({e}); resetting from SEARCHING to QUEUED."
+                )
+                try:
+                    with self.work_db.session_scope() as session:
+                        item = session.get(DownloadQueue, download_id)
+                        if item and str(item.status).upper() == DownloadStatus.SEARCHING.value:
+                            item.status = DownloadStatus.QUEUED.value
+                            item.updated_at = utc_now()
+                except Exception:
+                    pass
+                raise
             logger.error(
                 f"Error executing waterfall search and download {download_id}: {e}",
                 exc_info=True,
@@ -1899,9 +1981,12 @@ class DownloadManager:
                 continue
 
             try:
+                from core.nexus_framework.sdk.contracts import ProviderUnavailableError
+
                 # Try to find which provider has this download
                 status = None
                 found_provider = None
+                provider_unreachable = False
 
                 for provider in providers:
                     if not hasattr(provider, "_async_get_download_status") and not hasattr(
@@ -1920,6 +2005,12 @@ class DownloadManager:
                             found_provider = provider.name
                             logger.debug(f"  Found download {db_id} on {provider.name}")
                             break
+                    except ProviderUnavailableError as ue:
+                        provider_unreachable = True
+                        logger.warning(
+                            f"  {provider.name} unreachable while polling download {db_id}: {ue}; preserving DOWNLOADING state."
+                        )
+                        continue
                     except Exception as e:
                         logger.debug(f"  {provider.name} doesn't have {provider_id}: {e}")
                         continue
@@ -2077,7 +2168,7 @@ class DownloadManager:
                             logger.info(
                                 f"DownloadQueue {db_id} (Provider {found_provider}, ID {provider_id}) finished with status: {new_status}"
                             )
-                else:
+                elif not provider_unreachable:
                     logger.warning(
                         f"DownloadQueue {db_id} not found in active transfers (disappeared) - "
                         f"treating as failed, cleaning remote state, and rotating candidate."
@@ -3580,6 +3671,7 @@ class DownloadManager:
         if self._loop_task and not self._loop_task.done():
             return
         try:
+            has_queued = False
             with self.work_db.session_scope() as session:
                 has_active = (
                     session.query(DownloadQueue.id)
@@ -3587,9 +3679,22 @@ class DownloadManager:
                     .first()
                     is not None
                 )
-            if not has_active:
-                return
-            asyncio.run(self._check_active_downloads())
+                has_queued = (
+                    session.query(DownloadQueue.id)
+                    .filter(DownloadQueue.status.in_([DownloadStatus.QUEUED.value, DownloadStatus.RETRYING.value]))
+                    .first()
+                    is not None
+                )
+            if has_active:
+                asyncio.run(self._check_active_downloads())
+            import time as _time
+
+            if has_queued and _time.monotonic() >= getattr(self, "_provider_backoff_until", 0.0):
+                from core.task_manager.task_queue import job_queue
+
+                if job_queue._running and not job_queue._is_running.get("download_manager", False):
+                    if self._get_active_download_providers():
+                        job_queue.trigger_job_by_name("download_manager")
         except Exception as e:
             logger.debug(f"Active download poll cycle failed: {e}")
 
