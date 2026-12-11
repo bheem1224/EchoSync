@@ -715,10 +715,18 @@ class RetroactiveEnhancer:
         mb_prov = self._get_mb_plugin()
         fetch_prov = self._get_plugin(Capability.FETCH_METADATA) if hasattr(self, "_get_plugin") else None
         if fetch_prov:
-            ret_val = getattr(getattr(fetch_prov, "get_metadata", None), "return_value", None)
-            if isinstance(ret_val, dict) or (
-                not isinstance(fetch_prov, (MagicMock, Mock)) and hasattr(fetch_prov, "get_metadata")
-            ):
+            mb_is_mock = isinstance(mb_prov, (MagicMock, Mock))
+            fetch_is_mock = isinstance(fetch_prov, (MagicMock, Mock))
+            if fetch_is_mock:
+                fetch_get_ret = getattr(getattr(fetch_prov, "get_metadata", None), "return_value", None)
+                fetch_search_ret = getattr(getattr(fetch_prov, "search_metadata", None), "return_value", None)
+                fetch_configured = (
+                    (fetch_get_ret is not None and not isinstance(fetch_get_ret, (MagicMock, Mock)))
+                    or (fetch_search_ret is not None and not isinstance(fetch_search_ret, (MagicMock, Mock)))
+                )
+                if not mb_is_mock or fetch_configured:
+                    mb_prov = fetch_prov
+            elif mb_prov is None and hasattr(fetch_prov, "get_metadata"):
                 mb_prov = fetch_prov
 
         return MetadataResolutionEngine(

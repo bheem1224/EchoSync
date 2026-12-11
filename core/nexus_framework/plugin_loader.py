@@ -560,6 +560,7 @@ class PluginLoader:
     _recovery_lock = threading.Lock()
     _recovery_state: dict[int, dict[str, Any]] = {}
     _recovering_ids: set[int] = set()
+    _ever_loaded_ids: set[int] = set()
 
     def __init__(self, app_root: Path, main_app=None):
         self.app_root = Path(app_root)
@@ -2442,6 +2443,7 @@ class PluginRegistry:
         plugin_id = generate_plugin_id(name.lower())
         cls._plugins[plugin_id] = plugin_cls
         cls._plugin_sources[plugin_id] = source_type
+        PluginLoader._ever_loaded_ids.add(plugin_id)
         logger.debug(f"Registered plugin '{name}' (source: {source_type})")
 
     @classmethod
@@ -2510,7 +2512,8 @@ class PluginRegistry:
             with PluginLoader._recovery_lock:
                 rec_state = PluginLoader._recovery_state.get(plugin_id, {"attempts": 0, "next_retry_ts": 0.0})
                 can_try = (
-                    plugin_id not in PluginLoader._recovering_ids
+                    plugin_id in PluginLoader._ever_loaded_ids
+                    and plugin_id not in PluginLoader._recovering_ids
                     and rec_state.get("attempts", 0) < 5
                     and _time.monotonic() >= rec_state.get("next_retry_ts", 0.0)
                 )

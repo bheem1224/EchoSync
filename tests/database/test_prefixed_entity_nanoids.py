@@ -85,6 +85,15 @@ def test_alembic_migration_backfills_prefixed_sync_ids(tmp_path: Path, monkeypat
         );
         INSERT INTO artists (id, name) VALUES (1, 'Artist One'), (2, 'Artist Two');
         INSERT INTO albums (id, title, artist_id) VALUES (1, 'Album One', 1), (2, 'Album Two', 2);
+        CREATE TABLE tracks (
+            id INTEGER PRIMARY KEY,
+            title VARCHAR NOT NULL,
+            artist_id INTEGER NOT NULL,
+            album_id INTEGER,
+            FOREIGN KEY (artist_id) REFERENCES artists(id) ON DELETE CASCADE,
+            FOREIGN KEY (album_id) REFERENCES albums(id) ON DELETE CASCADE
+        );
+        INSERT INTO tracks (id, title, artist_id, album_id) VALUES (10, 'Cascade Guard Track', 1, 1);
         """
     )
     conn.commit()
@@ -94,16 +103,24 @@ def test_alembic_migration_backfills_prefixed_sync_ids(tmp_path: Path, monkeypat
     monkeypatch.setattr("database.music_database._music_db_instance", db, raising=False)
     monkeypatch.setattr("database.music_database.get_database", lambda *a, **kw: db)
     try:
-        cfg = Config("alembic.ini", ini_section="alembic:music")
+        repo_root = Path(__file__).resolve().parents[2]
+        music_ini = repo_root / "database" / "migrations" / "music" / "alembic.ini"
+        cfg = Config(str(music_ini))
+        cfg.attributes["configure_logger"] = False
+        cfg.set_main_option("script_location", str(music_ini.parent))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path.as_posix()}")
         command.upgrade(cfg, "h2b3c4d5e6f7")
     finally:
         db.dispose()
 
-    # Verify schema, NOT NULL, unique index, and prefixed values
+    # Verify schema, NOT NULL, unique index, prefixed values, and FK-cascade preservation
     verify_conn = sqlite3.connect(str(db_path))
     artist_rows = verify_conn.execute("SELECT id, sync_id FROM artists ORDER BY id").fetchall()
     album_rows = verify_conn.execute("SELECT id, sync_id FROM albums ORDER BY id").fetchall()
+    track_row = verify_conn.execute("SELECT id, title FROM tracks WHERE id = 10").fetchone()
     verify_conn.close()
+
+    assert track_row == (10, "Cascade Guard Track")
 
     assert len(artist_rows) == 2
     assert len(album_rows) == 2

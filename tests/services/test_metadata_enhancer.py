@@ -1085,6 +1085,7 @@ def test_trust_gate_rejects_divergent_candidate(tmp_path, monkeypatch):
         "year": 2011,
         "isrc": "GBARL1101234",
     }
+    mock_mb.search_metadata.return_value = []
     monkeypatch.setattr(
         PluginRegistry,
         "get_plugin",

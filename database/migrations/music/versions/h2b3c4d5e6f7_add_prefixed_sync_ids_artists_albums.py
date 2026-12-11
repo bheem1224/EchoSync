@@ -38,7 +38,10 @@ def _upgrade_entity_sync_id(
 
     columns = {col["name"]: col for col in inspector.get_columns(table_name)}
     if "sync_id" not in columns:
-        op.add_column(table_name, sa.Column("sync_id", sa.String(), nullable=True))
+        op.add_column(
+            table_name,
+            sa.Column("sync_id", sa.String(), nullable=False, server_default=""),
+        )
 
     rows = conn.execute(sa.text(f"SELECT id, sync_id FROM {table_name}")).fetchall()
     seen: set[str] = {
@@ -60,20 +63,8 @@ def _upgrade_entity_sync_id(
 
     inspector = sa.inspect(conn)
     existing_indexes = {idx["name"] for idx in inspector.get_indexes(table_name)}
-    col_info = {col["name"]: col for col in inspector.get_columns(table_name)}.get("sync_id")
-    needs_not_null = col_info is None or col_info.get("nullable", True)
-    needs_index = index_name not in existing_indexes
-
-    if needs_not_null or needs_index:
-        with op.batch_alter_table(table_name, schema=None) as batch_op:
-            if needs_not_null:
-                batch_op.alter_column(
-                    "sync_id",
-                    existing_type=sa.String(),
-                    nullable=False,
-                )
-            if needs_index:
-                batch_op.create_index(index_name, ["sync_id"], unique=True)
+    if index_name not in existing_indexes:
+        op.create_index(index_name, table_name, ["sync_id"], unique=True)
 
 
 def _downgrade_entity_sync_id(
@@ -87,12 +78,10 @@ def _downgrade_entity_sync_id(
 
     existing_indexes = {idx["name"] for idx in inspector.get_indexes(table_name)}
     columns = {col["name"] for col in inspector.get_columns(table_name)}
-    if index_name in existing_indexes or "sync_id" in columns:
-        with op.batch_alter_table(table_name, schema=None) as batch_op:
-            if index_name in existing_indexes:
-                batch_op.drop_index(index_name)
-            if "sync_id" in columns:
-                batch_op.drop_column("sync_id")
+    if index_name in existing_indexes:
+        op.drop_index(index_name, table_name=table_name)
+    if "sync_id" in columns:
+        op.drop_column(table_name, "sync_id")
 
 
 def upgrade() -> None:

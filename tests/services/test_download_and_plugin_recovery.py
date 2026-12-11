@@ -252,3 +252,4 @@ def test_plugin_recovery_watchdog_and_lazy_create_instance(tmp_path: Path, monke
         PluginRegistry.unregister(pid)
         PluginLoader._recovery_state.clear()
         PluginLoader._recovering_ids.clear()
+        PluginLoader._ever_loaded_ids.discard(pid)
