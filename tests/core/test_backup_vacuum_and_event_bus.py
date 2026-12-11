@@ -88,3 +88,23 @@ def test_event_bus_publish_lightweight_passport():
         assert "_origin" in received[0]
     finally:
         bus.stop(timeout=2.0)
+
+
+def test_plugin_abi_legacy_echo_sync_track_reexport():
+    import core.models
+    from core.db.echo_sync_track import (
+        DownloadStatus,
+        EchosyncAlbum,
+        EchosyncArtist,
+        EchosyncMedia,
+        EchosyncTrack,
+        QualityTag,
+    )
+
+    assert EchosyncTrack is core.models.EchosyncTrack
+    assert EchosyncMedia is core.models.EchosyncMedia
+    assert EchosyncAlbum is core.models.EchosyncAlbum
+    assert EchosyncArtist is core.models.EchosyncArtist
+    assert DownloadStatus is core.models.DownloadStatus
+    assert QualityTag is core.models.QualityTag
+
