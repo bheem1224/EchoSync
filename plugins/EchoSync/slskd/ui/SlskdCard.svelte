@@ -21,6 +21,8 @@
   let webhookLoading = false;
   let webhookTesting = false;
   let webhookTestResult = null;
+  let requireWebhookSecret = true;
+  let updatingWebhookAuth = false;
   let copiedYaml = false;
   let copiedUrl = false;
 
@@ -36,6 +38,9 @@
       webhookLoading = true;
       const resp = await fetch(`${apiBase}/webhooks/info`);
       const data = await resp.json();
+      if (data && typeof data.require_webhook_secret === "boolean") {
+        requireWebhookSecret = data.require_webhook_secret;
+      }
       if (data && data.endpoint) {
         webhookEndpoint = data.endpoint;
       }
@@ -43,6 +48,31 @@
       console.error("Failed to load webhook info:", err);
     } finally {
       webhookLoading = false;
+    }
+  }
+
+  async function toggleWebhookSecret() {
+    try {
+      updatingWebhookAuth = true;
+      webhookTestResult = null;
+      const resp = await fetch(`${apiBase}/webhooks/settings`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ require_webhook_secret: requireWebhookSecret }),
+      });
+      const data = await resp.json();
+      if (resp.ok && data) {
+        if (typeof data.require_webhook_secret === "boolean") {
+          requireWebhookSecret = data.require_webhook_secret;
+        }
+        if (data.endpoint) {
+          webhookEndpoint = data.endpoint;
+        }
+      }
+    } catch (err) {
+      console.error("Failed to update webhook auth setting:", err);
+    } finally {
+      updatingWebhookAuth = false;
     }
   }
 
@@ -107,6 +137,9 @@
         apiKey = data.api_key || "";
         hasApiKeyInDb = data.has_api_key || false;
         connected = data.configured || false;
+        if (typeof data.require_webhook_secret === "boolean") {
+          requireWebhookSecret = data.require_webhook_secret;
+        }
       }
     } catch (error) {
       console.error("Failed to load slskd settings:", error);
@@ -315,6 +348,21 @@
 
       {#if webhookEndpoint}
         <div class="webhook-details">
+          <label class="form-field">
+            <span class="field-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+              <input
+                type="checkbox"
+                bind:checked={requireWebhookSecret}
+                on:change={toggleWebhookSecret}
+                disabled={updatingWebhookAuth}
+              />
+              <span>Require Webhook Secret</span>
+            </span>
+            <span class="helper-text"
+              >Disable for local LAN-only installs where slskd talks directly to EchoSync without an X-EchoSync-Secret header.</span
+            >
+          </label>
+
           <label class="form-field">
             <span class="field-label">Webhook Callback URL</span>
             <div class="copy-input-wrapper">

@@ -56,6 +56,39 @@ def _get_slskd_provider():
     return SlskdProvider()
 
 
+def _as_bool(value: Any, default: bool = True) -> bool:
+    """Parse persisted boolean or string config flags safely."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    s = str(value).strip().lower()
+    if s in {"false", "0", "no", "off", ""}:
+        return False
+    if s in {"true", "1", "yes", "on"}:
+        return True
+    return default
+
+
+def _extract_transfer_fields(payload: dict[str, Any]) -> tuple[str, str, str | None]:
+    """Extract (filename, username, local_path) from real slskd or legacy/test webhook payloads."""
+    transfer = payload.get("transfer") if isinstance(payload.get("transfer"), dict) else {}
+    file_info = payload.get("file") if isinstance(payload.get("file"), dict) else {}
+    filename = transfer.get("filename") or file_info.get("filename") or payload.get("filename") or ""
+    username = transfer.get("username") or payload.get("username") or file_info.get("username") or ""
+    local_path = (
+        payload.get("localFilename")
+        or payload.get("local_filename")
+        or transfer.get("localFilename")
+        or file_info.get("localPath")
+        or payload.get("local_path")
+        or None
+    )
+    return str(filename), str(username), str(local_path) if local_path else None
+
+
 def _resolve_task_id_from_payload(payload: dict[str, Any]) -> int | None:
     """
     Extract task_id from payload, or lookup DownloadQueue record matching
@@ -69,12 +102,7 @@ def _resolve_task_id_from_payload(payload: dict[str, Any]) -> int | None:
             pass
 
     # 2. Extract transfer metadata from slskd webhook payload
-    # slskd payload format example:
-    # {"event": "DownloadFileComplete", "file": {"filename": "..."}, "username": "..."}
-    # or {"filename": "...", "username": "...", ...}
-    file_info = payload.get("file") if isinstance(payload.get("file"), dict) else {}
-    filename = file_info.get("filename") or payload.get("filename") or ""
-    username = payload.get("username") or file_info.get("username") or ""
+    filename, username, _ = _extract_transfer_fields(payload)
 
     if not filename and not username:
         return None
@@ -92,9 +120,7 @@ def _find_completed_file_path(payload: dict[str, Any]) -> str | None:
     provider = _get_slskd_provider()
     download_dir = getattr(provider, "download_path", Path("./downloads"))
 
-    file_info = payload.get("file") if isinstance(payload.get("file"), dict) else {}
-    filename = file_info.get("filename") or payload.get("filename") or ""
-    local_path_raw = file_info.get("localPath") or payload.get("local_path")
+    filename, _, local_path_raw = _extract_transfer_fields(payload)
 
     if local_path_raw and Path(local_path_raw).exists():
         return str(Path(local_path_raw).resolve())
@@ -128,7 +154,8 @@ async def on_webhook_received(slug: str, payload: dict[str, Any]) -> None:
         list(payload.keys()),
     )
 
-    event_type = payload.get("event") or payload.get("type") or payload.get("status")
+    transfer = payload.get("transfer") if isinstance(payload.get("transfer"), dict) else {}
+    event_type = payload.get("event") or payload.get("type") or payload.get("status") or transfer.get("state")
     # Case-insensitive event check
     event_str = str(event_type).strip() if event_type else ""
 
@@ -173,7 +200,13 @@ async def on_webhook_received(slug: str, payload: dict[str, Any]) -> None:
         "cancelled",
     ]:
         task_id = _resolve_task_id_from_payload(payload)
-        error_msg = payload.get("error") or payload.get("message") or "REMOTE_TRANSFER_FAILED"
+        error_msg = (
+            payload.get("error")
+            or payload.get("message")
+            or transfer.get("exception")
+            or transfer.get("state")
+            or "REMOTE_TRANSFER_FAILED"
+        )
         logger.warning("DownloadFileFailed matched: task_id=%s, error=%s", task_id, error_msg)
 
         if task_id:
@@ -341,6 +374,21 @@ def _handle_service_degraded(data: dict[str, Any]) -> None:
     )
 
 
+def sync_webhook_registration(require_secret: bool | None = None) -> dict[str, Any]:
+    """Register or update the slskd download_status webhook endpoint using current auth preference."""
+    if require_secret is None:
+        try:
+            require_secret = _as_bool(sdk.config.get("require_webhook_secret", True), default=True)
+        except Exception:
+            require_secret = True
+
+    return sdk.webhooks.register_endpoint(
+        slug="download_status",
+        allow_unauthenticated=not bool(require_secret),
+        namespace=PLUGIN_NAMESPACE,
+    )
+
+
 def initialize_plugin() -> None:
     """Initialize plugin: register webhook endpoint, wire event listeners, and register hooks."""
     try:
@@ -349,14 +397,12 @@ def initialize_plugin() -> None:
         crc32_id = compute_plugin_crc32(PLUGIN_NAMESPACE)
 
         # 1. Register default webhook endpoint
-        reg = sdk.webhooks.register_endpoint(
-            slug="download_status",
-            allow_unauthenticated=False,
-        )
+        reg = sync_webhook_registration()
         logger.info(
-            "EchoSync.slskd webhook registered: %s (CRC32: %d)",
+            "EchoSync.slskd webhook registered: %s (CRC32: %d, require_secret=%s)",
             reg.get("url"),
             crc32_id,
+            not bool(reg.get("allow_unauthenticated", False)),
         )
 
         # 2. Register functional webhook handler for this plugin's CRC32 ID

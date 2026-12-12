@@ -140,6 +140,26 @@ class AutoImportService:
         self._start_watcher()
 
         event_bus.subscribe("TRACK_IMPORTED", self._on_track_imported)
+        event_bus.subscribe("DOWNLOAD_FILE_READY", self._on_download_file_ready)
+
+    def _on_download_file_ready(self, payload: dict) -> None:
+        """Nudge auto_import_scan immediately when a download provider signals file completion."""
+        try:
+            task_id = payload.get("task_id") or payload.get("download_id")
+            file_path = payload.get("file_path")
+            logger.info(
+                "DOWNLOAD_FILE_READY received (task_id=%s, file_path=%s); nudging auto_import_scan.",
+                task_id,
+                file_path,
+            )
+            from core.task_manager.task_queue import job_queue
+
+            if getattr(job_queue, "_running", False):
+                if "auto_import_scan" not in getattr(job_queue, "_jobs", {}):
+                    self._register_jobs()
+                job_queue.trigger_job_by_name("auto_import_scan", params={"force_scan": True})
+        except Exception as exc:
+            logger.debug("Could not nudge auto_import_scan on DOWNLOAD_FILE_READY: %s", exc)
 
     def _on_track_imported(self, payload: dict) -> None:
         """Handle TRACK_IMPORTED by evicting matching pending ReviewTasks and /poor_metadata orphans."""

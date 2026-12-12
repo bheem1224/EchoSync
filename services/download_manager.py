@@ -1912,6 +1912,101 @@ class DownloadManager:
         except Exception:
             pass
 
+    def _recover_disappeared_transfer(
+        self,
+        db_id: int,
+        provider_id: str,
+        providers: list[PluginBase],
+    ) -> bool:
+        """Check library DB and download directories before failing a missing transfer as TRANSFER_DISAPPEARED."""
+        from pathlib import Path
+
+        artist = ""
+        title = ""
+        duration = None
+        isrc = None
+        dl_path_str = None
+        active_cand = provider_id
+
+        with self.work_db.session_scope() as session:
+            item = session.get(DownloadQueue, db_id)
+            if not item:
+                return False
+            track_data = item.echo_sync_track if isinstance(item.echo_sync_track, dict) else {}
+            artist = track_data.get("artist_name") or track_data.get("artist") or ""
+            title = track_data.get("title") or track_data.get("raw_title") or ""
+            duration = track_data.get("duration_ms") or track_data.get("duration")
+            isrc = track_data.get("isrc")
+            dl_path_str = track_data.get("downloaded_file_path")
+            active_cand = item.active_candidate_id or provider_id
+
+        # 1. Ground truth: already imported into music.db?
+        if (isrc or (artist and title)) and self._track_exists_in_library(
+            artist, title, duration=duration, isrc=isrc
+        ):
+            logger.info(
+                f"DownloadQueue {db_id} ('{title}') absent from active transfers but already in library -> COMPLETED."
+            )
+            self.handle_verification_success(db_id)
+            return True
+
+        # 2. Completed file already sitting on disk in download_dir?
+        candidate_roots: list[Path] = []
+        dl_dir_cfg = config_manager.get("storage.download_dir") or config_manager.get("download_dir")
+        if dl_dir_cfg:
+            candidate_roots.append(Path(dl_dir_cfg))
+        for prov in providers:
+            p_dir = getattr(prov, "download_path", None)
+            if p_dir:
+                candidate_roots.append(Path(p_dir))
+
+        target_basename = None
+        if dl_path_str:
+            p = Path(str(dl_path_str))
+            if p.is_file() and p.stat().st_size > 0:
+                self._transfer_progress_tracker.pop(db_id, None)
+                self.transition_to_verifying(db_id, file_path=str(p))
+                return True
+            target_basename = p.name
+        if not target_basename and active_cand:
+            target_basename = Path(str(active_cand).split("|")[-1].replace("\\", "/")).name
+
+        if target_basename:
+            target_lower = target_basename.lower()
+            skip_parts = {".staging", "poor_metadata", "quarantine"}
+            seen_roots: set[Path] = set()
+            for root in candidate_roots:
+                try:
+                    resolved_root = root.resolve()
+                    if resolved_root in seen_roots or not resolved_root.exists():
+                        continue
+                    seen_roots.add(resolved_root)
+                    for match_p in resolved_root.rglob("*"):
+                        if any(part.lower() in skip_parts for part in match_p.parts):
+                            continue
+                        if (
+                            match_p.is_file()
+                            and match_p.name.lower() == target_lower
+                            and match_p.stat().st_size > 0
+                        ):
+                            logger.info(
+                                f"DownloadQueue {db_id} absent from active transfers but found on disk: {match_p} -> VERIFYING."
+                            )
+                            self._transfer_progress_tracker.pop(db_id, None)
+                            self.transition_to_verifying(db_id, file_path=str(match_p))
+                            try:
+                                from core.task_manager.task_queue import job_queue
+
+                                if getattr(job_queue, "_running", False):
+                                    job_queue.trigger_job_by_name("auto_import_scan", params={"force_scan": True})
+                            except Exception:
+                                pass
+                            return True
+                except Exception:
+                    continue
+
+        return False
+
     async def _handle_active_download_failure(
         self,
         db_id: int,
@@ -2169,6 +2264,8 @@ class DownloadManager:
                                 f"DownloadQueue {db_id} (Provider {found_provider}, ID {provider_id}) finished with status: {new_status}"
                             )
                 elif not provider_unreachable:
+                    if self._recover_disappeared_transfer(db_id, provider_id, providers):
+                        continue
                     logger.warning(
                         f"DownloadQueue {db_id} not found in active transfers (disappeared) - "
                         f"treating as failed, cleaning remote state, and rotating candidate."
@@ -2847,8 +2944,10 @@ class DownloadManager:
 
     def handle_verification_success(self, download_id: int, file_path: str | None = None) -> bool:
         """Transition item from VERIFYING to COMPLETED and emit DOWNLOAD_COMPLETED."""
-        self._remaster_fallback_ids.discard(download_id)
-        self._transfer_progress_tracker.pop(download_id, None)
+        if hasattr(self, "_remaster_fallback_ids"):
+            self._remaster_fallback_ids.discard(download_id)
+        if hasattr(self, "_transfer_progress_tracker"):
+            self._transfer_progress_tracker.pop(download_id, None)
         with self.work_db.session_scope() as session:
             item = session.get(DownloadQueue, download_id)
             if not item:
@@ -3642,9 +3741,9 @@ class DownloadManager:
                 try:
                     from core.task_manager.task_queue import job_queue
 
-                    job_queue.trigger_job_by_name("auto_import_batch")
+                    job_queue.trigger_job_by_name("auto_import_scan", params={"force_scan": True})
                 except Exception as ne:
-                    logger.debug(f"Could not nudge auto_import_batch: {ne}")
+                    logger.debug(f"Could not nudge auto_import_scan: {ne}")
         except Exception as e:
             logger.debug(f"VERIFYING reconciliation pass failed: {e}")
 

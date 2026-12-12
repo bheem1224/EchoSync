@@ -4,6 +4,7 @@ import asyncio
 import json
 import shutil
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 from types import SimpleNamespace
 
 import pytest
@@ -253,3 +254,267 @@ def test_plugin_recovery_watchdog_and_lazy_create_instance(tmp_path: Path, monke
         PluginLoader._recovery_state.clear()
         PluginLoader._recovering_ids.clear()
         PluginLoader._ever_loaded_ids.discard(pid)
+
+
+@pytest.mark.asyncio
+async def test_transfer_disappeared_recovers_file_on_disk_to_verifying(tmp_path: Path, monkeypatch):
+    from core.database.models.working import DownloadQueue, DownloadStatus
+
+    dm, w_db = _make_dm(tmp_path, monkeypatch)
+    dl_dir = tmp_path / "downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    completed_file = dl_dir / "Artist - Track.flac"
+    completed_file.write_bytes(b"fLaC" + b"\x00" * 128)
+
+    try:
+        with w_db.session_scope() as s:
+            s.add(
+                DownloadQueue(
+                    id=501,
+                    status=DownloadStatus.DOWNLOADING.value,
+                    active_candidate_id="peer1|Music\\Artist - Track.flac",
+                    plugin_id="EchoSync.slskd",
+                    echo_sync_track={"title": "Track", "artist_name": "Artist"},
+                )
+            )
+            s.commit()
+
+        prov = MagicMock()
+        prov.name = "slskd"
+        prov.download_path = dl_dir
+        prov._async_get_download_status = AsyncMock(return_value=None)
+        monkeypatch.setattr(dm, "_get_active_download_providers", lambda: [prov])
+        monkeypatch.setattr(dm, "_track_exists_in_library", lambda *a, **kw: False)
+
+        await dm._check_active_downloads()
+
+        with w_db.session_scope() as s:
+            row = s.get(DownloadQueue, 501)
+            assert row is not None
+            assert row.status == DownloadStatus.VERIFYING.value
+            assert row.echo_sync_track.get("downloaded_file_path") == str(completed_file)
+    finally:
+        w_db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_transfer_disappeared_recovers_library_match_to_completed(tmp_path: Path, monkeypatch):
+    from core.database.models.working import DownloadQueue, DownloadStatus
+
+    dm, w_db = _make_dm(tmp_path, monkeypatch)
+    try:
+        with w_db.session_scope() as s:
+            s.add(
+                DownloadQueue(
+                    id=502,
+                    status=DownloadStatus.DOWNLOADING.value,
+                    active_candidate_id="peer2|Music\\Already Imported.flac",
+                    plugin_id="EchoSync.slskd",
+                    echo_sync_track={"title": "Already Imported", "artist_name": "Artist"},
+                )
+            )
+            s.commit()
+
+        prov = MagicMock()
+        prov.name = "slskd"
+        prov.download_path = tmp_path / "empty_downloads"
+        prov._async_get_download_status = AsyncMock(return_value=None)
+        monkeypatch.setattr(dm, "_get_active_download_providers", lambda: [prov])
+        monkeypatch.setattr(dm, "_track_exists_in_library", lambda *a, **kw: True)
+
+        await dm._check_active_downloads()
+
+        with w_db.session_scope() as s:
+            row = s.get(DownloadQueue, 502)
+            assert row is not None
+            assert row.status == DownloadStatus.COMPLETED.value
+    finally:
+        w_db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_slskd_status_lookup_case_insensitive_and_disk_fallback(tmp_path: Path, monkeypatch):
+    from plugins.EchoSync.slskd.client import SlskdProvider
+
+    dl_dir = tmp_path / "downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    disk_file = dl_dir / "Song.flac"
+    disk_file.write_bytes(b"fLaC" + b"\x00" * 64)
+
+    prov = object.__new__(SlskdProvider)
+    prov.base_url = "http://localhost:5030"
+    prov.download_path = dl_dir
+
+    # 1. Case-insensitive username & slash-normalized filename match
+    monkeypatch.setattr(
+        prov,
+        "_make_request",
+        AsyncMock(
+            return_value=[
+                {
+                    "username": "PeerAlpha",
+                    "directories": [
+                        {
+                            "files": [
+                                {
+                                    "filename": "Music/Artist/Song.flac",
+                                    "state": "Completed, Succeeded",
+                                    "percentComplete": 100,
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ]
+        ),
+    )
+    res1 = await prov._async_get_download_status("peeralpha|Music\\Artist\\Song.flac")
+    assert res1 is not None
+    assert res1["status"] == "complete"
+
+    # 2. Pruned from slskd transfers list, but file exists on disk -> still complete
+    monkeypatch.setattr(prov, "_make_request", AsyncMock(return_value=[]))
+    res2 = await prov._async_get_download_status("peeralpha|Music\\Artist\\Song.flac")
+    assert res2 is not None
+    assert res2["status"] == "complete"
+    assert res2["file_path"] == str(disk_file)
+
+
+def test_auto_importer_download_file_ready_nudges_scan(monkeypatch):
+    from core.task_manager.task_queue import job_queue
+    from services.auto_importer import AutoImportService
+
+    svc = object.__new__(AutoImportService)
+    triggered = []
+    monkeypatch.setattr(job_queue, "_running", True, raising=False)
+    monkeypatch.setattr(job_queue, "_jobs", {"auto_import_scan": object()}, raising=False)
+    monkeypatch.setattr(
+        job_queue,
+        "trigger_job_by_name",
+        lambda name, params=None: triggered.append((name, params)),
+    )
+
+    svc._on_download_file_ready({"task_id": 123, "file_path": "/downloads/track.flac"})
+    assert triggered == [("auto_import_scan", {"force_scan": True})]
+
+
+def test_request_manager_max_retries_one_prevents_duplicate_post(monkeypatch):
+    from core.request_manager import HttpError, RateLimitConfig, RequestManager, RetryConfig
+
+    calls = []
+
+    class FakeSession:
+        def request(self, method, url, timeout=15, **kwargs):
+            calls.append((method, url))
+            raise TimeoutError("simulated read timeout")
+
+    rm = RequestManager(
+        provider="slskd",
+        session_factory=FakeSession,
+        retry=RetryConfig(max_retries=3, base_backoff=0.0, max_backoff=0.0),
+        rate=RateLimitConfig(requests_per_second=0.0),
+    )
+    with pytest.raises(HttpError):
+        rm.request("POST", "http://localhost:5030/api/v0/searches", json={"searchText": "NEXZ loco"}, max_retries=1)
+
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_slskd_search_sends_client_uuid_and_cleans_up_on_failed_post(monkeypatch):
+    from plugins.EchoSync.slskd.client import SlskdProvider
+
+    prov = object.__new__(SlskdProvider)
+    prov.base_url = "http://localhost:5030"
+    prov.min_search_interval_s = 0.0
+    prov._last_search_post_ts = 0.0
+    prov._last_connected_ok_ts = 1e12
+    prov._last_stale_sweep_ts = 1e12
+    prov._in_flight_search_ids = set()
+
+    recorded = []
+
+    async def fake_make_request(method, endpoint, **kwargs):
+        recorded.append((method, endpoint, kwargs))
+        if method == "POST" and endpoint == "searches":
+            return None
+        return {}
+
+    monkeypatch.setattr(prov, "_check_soulseek_connected", AsyncMock(return_value=True))
+    monkeypatch.setattr(prov, "_make_request", fake_make_request)
+
+    with pytest.raises(ProviderUnavailableError):
+        await prov._do_async_search("NEXZ loco", timeout=10)
+
+    posts = [r for r in recorded if r[0] == "POST" and r[1] == "searches"]
+    deletes = [r for r in recorded if r[0] == "DELETE" and r[1].startswith("searches/")]
+    assert len(posts) == 1
+    assert posts[0][2].get("max_retries") == 1
+    sent_uuid = posts[0][2]["json"]["id"]
+    assert len(deletes) == 1
+    assert deletes[0][1] == f"searches/{sent_uuid}"
+    assert sent_uuid not in prov._in_flight_search_ids
+
+
+@pytest.mark.asyncio
+async def test_slskd_search_aborts_immediately_on_404_poll(monkeypatch):
+    from core.request_manager import HttpError
+    from plugins.EchoSync.slskd.client import SlskdProvider
+
+    prov = object.__new__(SlskdProvider)
+    prov.base_url = "http://localhost:5030"
+    prov.min_search_interval_s = 0.0
+    prov._last_search_post_ts = 0.0
+    prov._last_connected_ok_ts = 1e12
+    prov._last_stale_sweep_ts = 1e12
+    prov._in_flight_search_ids = set()
+
+    calls = []
+
+    async def fake_make_request(method, endpoint, **kwargs):
+        calls.append((method, endpoint))
+        if method == "POST" and endpoint == "searches":
+            return {"id": kwargs["json"]["id"]}
+        if method == "GET" and endpoint.startswith("searches/") and not endpoint.endswith("/responses"):
+            raise HttpError("HTTP 404", status=404)
+        return []
+
+    monkeypatch.setattr(prov, "_check_soulseek_connected", AsyncMock(return_value=True))
+    monkeypatch.setattr(prov, "_make_request", fake_make_request)
+    monkeypatch.setattr("plugins.EchoSync.slskd.client.asyncio.sleep", AsyncMock())
+
+    res = await prov._do_async_search("Fast Lane", timeout=60)
+    assert res == []
+    # Never polled /responses and never looped a second GET /searches/{id}
+    assert not any(ep.endswith("/responses") for _, ep in calls)
+    assert sum(1 for m, ep in calls if m == "GET" and ep.startswith("searches/")) == 1
+
+
+@pytest.mark.asyncio
+async def test_slskd_cleanup_preserves_in_flight_and_deletes_ended_orphans(monkeypatch):
+    from plugins.EchoSync.slskd.client import SlskdProvider
+
+    prov = object.__new__(SlskdProvider)
+    prov.base_url = "http://localhost:5030"
+    prov._in_flight_search_ids = {"active-sibling-1", "ended-sibling-2"}
+
+    deleted = []
+
+    async def fake_make_request(method, endpoint, **kwargs):
+        if method == "GET" and endpoint == "searches":
+            return [
+                {"id": "active-sibling-1", "state": "InProgress"},
+                {"id": "ended-sibling-2", "state": "Completed, TimedOut"},
+                {"id": "orphan-3", "state": "InProgress"},
+            ]
+        if method == "DELETE":
+            deleted.append(endpoint)
+            return {}
+        return None
+
+    monkeypatch.setattr(prov, "_make_request", fake_make_request)
+    count = await prov._cleanup_all_searches(include_active=False)
+    assert count == 2
+    assert "searches/active-sibling-1" not in deleted
+    assert "searches/ended-sibling-2" in deleted
+    assert "searches/orphan-3" in deleted

@@ -1,6 +1,7 @@
 import asyncio
 import re
 import time
+import uuid
 import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -471,6 +472,8 @@ class SlskdProvider(DownloaderProvider):
         self._last_search_post_ts: float = 0.0
         self.min_search_interval_s: float = 3.5  # Prevent Soulseek server burst soft-bans
         self._last_connected_ok_ts: float = 0.0
+        self._in_flight_search_ids: set[str] = set()
+        self._last_stale_sweep_ts: float = 0.0
         self._setup_client()
         self._register_health_check()
 
@@ -742,6 +745,9 @@ class SlskdProvider(DownloaderProvider):
                 logger.debug(
                     f"Search not found for deletion (already expired on slskd): {url}"
                 )
+            elif e.status == 404 and "searches/" in url and method == "GET":
+                # Propagate 404 on active search polling so _do_async_search aborts immediately.
+                raise
             elif e.status == 409 and "searches" in url and method == "POST":
                 # 409 = search slots full; caller handles cleanup + retry.
                 raise
@@ -1005,19 +1011,49 @@ class SlskdProvider(DownloaderProvider):
             logger.warning(f"Could not determine slskd network state: {e}")
             return False
 
-    async def _cleanup_all_searches(self) -> int:
-        """DELETE every active search on slskd to free search slots. Returns number deleted."""
+    _TERMINAL_SEARCH_STATES = frozenset({
+        "completed",
+        "complete",
+        "done",
+        "finished",
+        "timedout",
+        "cancelled",
+        "errored",
+        "failed",
+        "responselimitreached",
+        "filelimitreached",
+    })
+
+    @property
+    def in_flight_search_ids(self) -> set[str]:
+        """Lazy set of active slskd search IDs for sibling protection."""
+        try:
+            ids = self._in_flight_search_ids
+        except AttributeError:
+            ids = set()
+            self._in_flight_search_ids = ids
+        return ids
+
+    async def _cleanup_all_searches(self, *, include_active: bool = False) -> int:
+        """DELETE stale/ended (and orphaned) searches on slskd while protecting live sibling searches."""
         try:
             searches = await self._make_request("GET", "searches")
             if not searches or not isinstance(searches, list):
                 return 0
+            in_flight = self.in_flight_search_ids
             deleted = 0
             for s in searches:
-                sid = s.get("id") if isinstance(s, dict) else None
+                if not isinstance(s, dict):
+                    continue
+                sid = s.get("id")
                 if not sid:
                     continue
+                state_str = str(s.get("state") or "").lower()
+                is_terminal = any(ts in state_str for ts in self._TERMINAL_SEARCH_STATES)
+                if not include_active and sid in in_flight and not is_terminal:
+                    continue
                 try:
-                    await self._make_request("DELETE", f"searches/{sid}")
+                    await self._make_request("DELETE", f"searches/{sid}", max_retries=1)
                     deleted += 1
                 except Exception:
                     pass
@@ -1046,6 +1082,8 @@ class SlskdProvider(DownloaderProvider):
             return []
 
         search_id = None
+        client_search_id = None
+        _ = self.in_flight_search_ids
         try:
             if cancel_event and cancel_event.is_set():
                 return []
@@ -1059,7 +1097,22 @@ class SlskdProvider(DownloaderProvider):
                 )
                 raise ProviderUnavailableError("slskd is not connected to the Soulseek network")
 
+            # Periodic sweep of ended/orphaned searches (at most once per 120s) without touching live siblings
+            now_mono = time.monotonic()
+            try:
+                last_sweep = self._last_stale_sweep_ts
+            except AttributeError:
+                last_sweep = 0.0
+            if now_mono - last_sweep >= 120.0:
+                self._last_stale_sweep_ts = now_mono
+                try:
+                    await self._cleanup_all_searches(include_active=False)
+                except Exception:
+                    pass
+
+            client_search_id = str(uuid.uuid4())
             search_data = {
+                "id": client_search_id,
                 "searchText": query,
                 "timeout": timeout * 1000,
                 "filterResponses": True,
@@ -1067,11 +1120,13 @@ class SlskdProvider(DownloaderProvider):
                 "minimumPeerUploadSpeed": 0,
             }
 
-            # 1. Pace & Post Search (with one 409 recovery attempt)
+            # 1. Pace & Post Search (non-idempotent: max_retries=1 to prevent duplicate searches,
+            #    with one 409 recovery attempt)
             await self._pace_search_post()
+            search_id = client_search_id
 
             async def _post_search():
-                return await self._make_request("POST", "searches", json=search_data)
+                return await self._make_request("POST", "searches", json=search_data, max_retries=1)
 
             try:
                 response = await _post_search()
@@ -1080,27 +1135,34 @@ class SlskdProvider(DownloaderProvider):
                     logger.warning(
                         "Search slots full (HTTP 409) — clearing stale searches and retrying once"
                     )
-                    await self._cleanup_all_searches()
+                    await self._cleanup_all_searches(include_active=False)
+                    client_search_id = str(uuid.uuid4())
+                    search_data["id"] = client_search_id
+                    search_id = client_search_id
                     await asyncio.sleep(1)
                     await self._pace_search_post()
                     response = await self._make_request(
-                        "POST", "searches", json=search_data
+                        "POST", "searches", json=search_data, max_retries=1
                     )
                 else:
                     raise
             if not response:
                 raise ProviderUnavailableError("slskd search endpoint unreachable")
 
+            resp_id = None
             if isinstance(response, dict):
-                search_id = response.get("id")
+                resp_id = response.get("id")
             elif isinstance(response, list) and len(response) > 0:
-                search_id = (
+                resp_id = (
                     response[0].get("id") if isinstance(response[0], dict) else None
                 )
+            search_id = str(resp_id or client_search_id)
 
             if not search_id:
                 logger.error("No search ID returned")
                 return []
+
+            self._in_flight_search_ids.add(search_id)
 
             # 2. Live In-Poll Delta Evaluation up to `timeout` (60s default)
             # First poll at 6s (Soulseek P2P results rarely settle instantly), then every 4.5s.
@@ -1129,35 +1191,44 @@ class SlskdProvider(DownloaderProvider):
                 elapsed_time += sleep_s
                 poll_count += 1
 
-                # Check search state to see if it's complete
-                search_state = await self._make_request("GET", f"searches/{search_id}")
+                # Check search state to see if it's complete (abort immediately on HTTP 404)
+                try:
+                    search_state = await self._make_request("GET", f"searches/{search_id}")
+                except HttpError as poll_err:
+                    if poll_err.status == 404:
+                        logger.warning(
+                            f"Search {search_id} disappeared from slskd (HTTP 404); aborting poll immediately"
+                        )
+                        self._in_flight_search_ids.discard(search_id)
+                        search_id = None
+                        break
+                    raise
+
                 if search_state:
                     state = search_state.get("state", "").lower()
                     logger.debug(
                         f"Poll {poll_count} ({elapsed_time:.0f}s): Search state = '{state}'"
                     )
-                    terminal_states = {
-                        "completed",
-                        "complete",
-                        "done",
-                        "finished",
-                        "timedout",
-                        "cancelled",
-                        "errored",
-                        "failed",
-                        "responselimitreached",
-                        "filelimitreached",
-                    }
-                    if any(ts in state for ts in terminal_states):
+                    if any(ts in state for ts in self._TERMINAL_SEARCH_STATES):
                         terminal_state = True
                         logger.info(
                             f"Search reached terminal state: {state} (after {elapsed_time:.0f}s)"
                         )
 
                 # Fetch accumulated live responses while search is InProgress
-                responses_data = await self._make_request(
-                    "GET", f"searches/{search_id}/responses"
-                )
+                try:
+                    responses_data = await self._make_request(
+                        "GET", f"searches/{search_id}/responses"
+                    )
+                except HttpError as resp_err:
+                    if resp_err.status == 404:
+                        logger.warning(
+                            f"Search {search_id} responses missing on slskd (HTTP 404); aborting poll immediately"
+                        )
+                        self._in_flight_search_ids.discard(search_id)
+                        search_id = None
+                        break
+                    raise
                 if responses_data and isinstance(responses_data, list):
                     total_raw_responses = len(responses_data)
                     delta_results = self._process_search_responses(
@@ -1218,8 +1289,9 @@ class SlskdProvider(DownloaderProvider):
         finally:
             # 5. DELETE Search (Atomic cleanup)
             if search_id:
+                self._in_flight_search_ids.discard(search_id)
                 try:
-                    await self._make_request("DELETE", f"searches/{search_id}")
+                    await self._make_request("DELETE", f"searches/{search_id}", max_retries=1)
                     logger.debug(f"Atomic cleanup: Deleted search {search_id}")
                 except Exception as e:
                     logger.warning(f"Failed to delete search {search_id}: {e}")
@@ -1276,23 +1348,53 @@ class SlskdProvider(DownloaderProvider):
             return []
 
         if isinstance(all_downloads, list):
+            u_lower = username.lower()
             for entry in all_downloads:
                 if isinstance(entry, dict) and entry.get("username") == username:
+                    dirs = entry.get("directories", [])
+                    return dirs if isinstance(dirs, list) else []
+            for entry in all_downloads:
+                if isinstance(entry, dict) and str(entry.get("username") or "").lower() == u_lower:
                     dirs = entry.get("directories", [])
                     return dirs if isinstance(dirs, list) else []
             return []
 
         if isinstance(all_downloads, dict):
-            if all_downloads.get("username") == username and isinstance(
+            u_lower = username.lower()
+            if str(all_downloads.get("username") or "").lower() == u_lower and isinstance(
                 all_downloads.get("directories"), list
             ):
                 return all_downloads["directories"]
-            user_data = all_downloads.get(username, {})
+            user_data = all_downloads.get(username)
+            if not isinstance(user_data, dict):
+                for key, val in all_downloads.items():
+                    if str(key).lower() == u_lower and isinstance(val, dict):
+                        user_data = val
+                        break
             if isinstance(user_data, dict):
                 dirs = user_data.get("directories", [])
                 return dirs if isinstance(dirs, list) else []
 
         return []
+
+    def _find_completed_file_on_disk(self, safe_filename: str) -> Path | None:
+        """Locate a non-empty completed file matching *safe_filename* in download_path."""
+        if not safe_filename or not self.download_path or not self.download_path.exists():
+            return None
+        skip_parts = {".staging", "poor_metadata", "quarantine"}
+        direct = self.download_path / safe_filename
+        try:
+            if direct.is_file() and direct.stat().st_size > 0:
+                return direct
+            target_lower = safe_filename.lower()
+            for match_p in self.download_path.rglob("*"):
+                if any(part.lower() in skip_parts for part in match_p.parts):
+                    continue
+                if match_p.is_file() and match_p.name.lower() == target_lower and match_p.stat().st_size > 0:
+                    return match_p
+        except Exception:
+            pass
+        return None
 
     async def _async_get_download_status(
         self, download_id: str
@@ -1321,13 +1423,22 @@ class SlskdProvider(DownloaderProvider):
                 raise ProviderUnavailableError("slskd transfers endpoint unreachable")
             directories = self._extract_user_directories(all_downloads, username)
 
+            norm_target = filename.replace("\\", "/").lower()
+            safe_lower = safe_filename.lower()
+
             for directory in directories:
                 if isinstance(directory, dict):
                     files = directory.get("files", [])
                     for file_data in files:
                         if isinstance(file_data, dict):
                             file_filename = file_data.get("filename", "")
-                            if file_filename == filename:
+                            norm_file = str(file_filename).replace("\\", "/").lower()
+                            file_base = norm_file.rsplit("/", 1)[-1]
+                            if (
+                                file_filename == filename
+                                or norm_file == norm_target
+                                or (safe_lower and file_base == safe_lower)
+                            ):
                                 # Inspect both state and status (slskd returns e.g. "Completed, Errored" or state="Completed", status="Succeeded")
                                 state_combined = f"{file_data.get('state', '')} {file_data.get('status', '')}".lower()
                                 status = "unknown"
@@ -1386,6 +1497,27 @@ class SlskdProvider(DownloaderProvider):
                                     "speed": file_data.get("averageSpeed", 0.0) or 0.0,
                                     "size": file_data.get("size", 0),
                                 }
+
+            # Not found in active transfers - check if slskd already pruned it after completing to disk
+            disk_match = self._find_completed_file_on_disk(safe_filename)
+            if disk_match is not None:
+                local_path_str = str(disk_match)
+                logger.info(
+                    f"Download {download_id} absent from slskd transfers but present on disk: {local_path_str}"
+                )
+                return {
+                    "id": download_id,
+                    "status": "complete",
+                    "raw_state": "Completed, Succeeded (disk)",
+                    "filename": safe_filename,
+                    "remote_filename": filename,
+                    "file_path": local_path_str,
+                    "local_path": local_path_str,
+                    "username": username,
+                    "progress": 100.0,
+                    "speed": 0.0,
+                    "size": disk_match.stat().st_size,
+                }
 
             # Not found - might be completed and removed
             logger.debug(f"Download not found in active transfers: {download_id}")

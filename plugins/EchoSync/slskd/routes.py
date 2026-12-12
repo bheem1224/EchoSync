@@ -82,6 +82,29 @@ def activate_download_client(data: ActivateClientRequest | None = None):
 # ---------------------------------------------------------------------------
 
 
+def _as_bool(val, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in {"false", "0", "no", "off", ""}:
+        return False
+    if s in {"true", "1", "yes", "on"}:
+        return True
+    return default
+
+
+def _sync_webhook_registration(require_secret: bool | None = None) -> dict:
+    try:
+        from .plugin import sync_webhook_registration
+    except ImportError:
+        from plugins.EchoSync.slskd.plugin import sync_webhook_registration
+    return sync_webhook_registration(require_secret=require_secret)
+
+
 @router.get("/settings")
 def get_settings():
     """Get slskd configuration settings."""
@@ -90,6 +113,7 @@ def get_settings():
     try:
         slskd_url = sdk.config.get("slskd_url", "")
         server_name = sdk.config.get("server_name", "")
+        require_webhook_secret = _as_bool(sdk.config.get("require_webhook_secret", True), default=True)
         api_key = sdk.secrets.get("api_key") or ""
         masked_api_key = "****" if api_key else ""
 
@@ -99,6 +123,7 @@ def get_settings():
             "api_key": masked_api_key,
             "has_api_key": bool(api_key),
             "configured": bool(slskd_url and api_key),
+            "require_webhook_secret": require_webhook_secret,
         }
     except Exception as e:
         logger.error(f"Failed to get slskd settings: {e}", exc_info=True)
@@ -109,6 +134,7 @@ class SettingsRequest(BaseModel):
     slskd_url: str | None = ""
     api_key: str | None = ""
     server_name: str | None = ""
+    require_webhook_secret: bool | None = None
 
 
 @router.post("/settings")
@@ -126,6 +152,9 @@ def save_settings(data: SettingsRequest):
 
         sdk.config.set("slskd_url", slskd_url)
         sdk.config.set("server_name", server_name)
+        if data.require_webhook_secret is not None:
+            sdk.config.set("require_webhook_secret", bool(data.require_webhook_secret))
+            _sync_webhook_registration(require_secret=bool(data.require_webhook_secret))
         if api_key:
             sdk.secrets.set("api_key", api_key)
 
@@ -232,18 +261,42 @@ def get_api_key():
 # ---------------------------------------------------------------------------
 
 
+class WebhookSettingsRequest(BaseModel):
+    require_webhook_secret: bool = True
+
+
+@router.post("/webhooks/settings")
+def save_webhook_settings(data: WebhookSettingsRequest):
+    """Persist webhook authentication preference and re-register the slskd webhook endpoint."""
+    from core.nexus_framework.plugin_SDK import sdk
+
+    try:
+        require_secret = bool(data.require_webhook_secret)
+        sdk.config.set("require_webhook_secret", require_secret)
+        endpoint = _sync_webhook_registration(require_secret=require_secret)
+        return {
+            "success": True,
+            "require_webhook_secret": require_secret,
+            "endpoint": endpoint,
+        }
+    except Exception as e:
+        logger.error(f"Failed to save slskd webhook settings: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to save webhook settings")
+
+
 @router.get("/webhooks/info")
 def get_webhook_info():
     """Retrieve registered webhook endpoints and configuration for UI."""
     from core.plugins.sdk import sdk
 
     try:
+        require_secret = _as_bool(sdk.config.get("require_webhook_secret", True), default=True)
         endpoint = sdk.webhooks.get_endpoint("download_status")
-        if not endpoint:
-            # Register if not registered yet
-            endpoint = sdk.webhooks.register_endpoint("download_status")
+        if not endpoint or bool(endpoint.get("allow_unauthenticated", False)) != (not require_secret):
+            endpoint = _sync_webhook_registration(require_secret=require_secret)
         return {
             "success": True,
+            "require_webhook_secret": require_secret,
             "endpoint": endpoint,
         }
     except Exception as e:

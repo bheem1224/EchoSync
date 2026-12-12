@@ -439,3 +439,120 @@ async def test_slskd_lifecycle_webhook_events():
         time.sleep(0.05)
         assert len(degraded_events) >= 1
         assert degraded_events[-1].get("service") == "EchoSync.slskd"
+
+
+def test_slskd_nested_transfer_webhook_payload_transitions_verifying(webhook_client, mock_work_db, tmp_path):
+    """Real slskd DownloadFileComplete payloads nest username/filename under transfer and localFilename."""
+    task_id = 77
+    dl_file = tmp_path / "Nested Track.flac"
+    dl_file.write_bytes(b"fLaC" + b"\x00" * 64)
+
+    with mock_work_db.session_scope() as session:
+        session.add(
+            DownloadQueue(
+                id=task_id,
+                active_candidate_id="peer_alpha|Music\\Artist\\Nested Track.flac",
+                plugin_id="EchoSync.slskd",
+                status=DownloadStatus.DOWNLOADING.value,
+                echo_sync_track={"title": "Nested Track"},
+            )
+        )
+        session.commit()
+
+    ready_events = []
+    event_bus.subscribe("DOWNLOAD_FILE_READY", ready_events.append)
+
+    ep = sdk.webhooks.get_endpoint("download_status", namespace="EchoSync.slskd") or sdk.webhooks.register_endpoint(
+        "download_status", namespace="EchoSync.slskd"
+    )
+    secret = ep.get("secret")
+
+    from core.plugins.sdk import _WEBHOOK_HANDLERS, compute_plugin_crc32
+    from plugins.EchoSync.slskd.plugin import on_webhook_received
+
+    crc = compute_plugin_crc32("EchoSync.slskd")
+    if on_webhook_received not in _WEBHOOK_HANDLERS.get(crc, []):
+        _WEBHOOK_HANDLERS.setdefault(crc, []).append(on_webhook_received)
+
+    payload = {
+        "type": "DownloadFileComplete",
+        "localFilename": str(dl_file),
+        "transfer": {
+            "username": "peer_alpha",
+            "filename": "Music\\Artist\\Nested Track.flac",
+            "state": "Completed, Succeeded",
+        },
+    }
+    with (
+        patch("database.working_database.get_working_database", return_value=mock_work_db),
+        patch("web.routes.webhooks.lookup_registered_endpoint", return_value={"secret": secret}),
+    ):
+        resp = webhook_client.post(
+            "/api/v1/webhooks/EchoSync.slskd/download_status",
+            headers={"X-EchoSync-Secret": secret},
+            json=payload,
+        )
+        assert resp.status_code == 200
+
+    with mock_work_db.session_scope() as session:
+        item = session.get(DownloadQueue, task_id)
+        assert item is not None
+        assert item.status == DownloadStatus.VERIFYING.value
+        assert item.echo_sync_track.get("downloaded_file_path") == str(dl_file.resolve())
+
+    assert any(ev.get("task_id") == task_id for ev in ready_events)
+
+
+def test_slskd_optional_webhook_secret_setting_toggle(webhook_client):
+    """Toggling require_webhook_secret in slskd routes switches between allow_unauthenticated=True and 401 enforcement."""
+    from fastapi import FastAPI
+    from plugins.EchoSync.slskd.routes import router as slskd_router
+
+    app = FastAPI()
+    app.include_router(webhooks_router)
+    app.include_router(slskd_router, prefix="/api/v1/plugins/EchoSync.slskd")
+    client = TestClient(app)
+
+    store: dict[str, object] = {}
+    mock_sdk = MagicMock()
+    mock_sdk.config.get.side_effect = lambda k, default=None: store.get(k, default)
+    mock_sdk.config.set.side_effect = lambda k, v: store.__setitem__(k, v)
+
+    with patch("core.nexus_framework.plugin_SDK.sdk", mock_sdk):
+        # 1. Disable secret requirement (LAN-only mode)
+        resp_off = client.post(
+            "/api/v1/plugins/EchoSync.slskd/webhooks/settings",
+            json={"require_webhook_secret": False},
+        )
+        assert resp_off.status_code == 200
+        body_off = resp_off.json()
+        assert body_off["require_webhook_secret"] is False
+        assert body_off["endpoint"]["allow_unauthenticated"] is True
+        assert body_off["endpoint"]["secret"] is None
+        assert "X-EchoSync-Secret" not in body_off["endpoint"]["yaml_template"]
+
+        # Unauthenticated webhook POST succeeds
+        post_unauth = client.post(
+            "/api/v1/webhooks/EchoSync.slskd/download_status",
+            json={"event": "TestPing"},
+        )
+        assert post_unauth.status_code == 200
+
+        # 2. Re-enable secret requirement
+        resp_on = client.post(
+            "/api/v1/plugins/EchoSync.slskd/webhooks/settings",
+            json={"require_webhook_secret": True},
+        )
+        assert resp_on.status_code == 200
+        body_on = resp_on.json()
+        assert body_on["require_webhook_secret"] is True
+        assert body_on["endpoint"]["allow_unauthenticated"] is False
+        assert body_on["endpoint"]["secret"]
+        assert "X-EchoSync-Secret" in body_on["endpoint"]["yaml_template"]
+
+        # Unauthenticated webhook POST is now rejected with 401
+        post_rejected = client.post(
+            "/api/v1/webhooks/EchoSync.slskd/download_status",
+            json={"event": "TestPing"},
+        )
+        assert post_rejected.status_code == 401
