@@ -112,15 +112,10 @@ class RequestManager:
         )
 
     def _should_retry(
-        self,
-        resp: Response | None,
-        exc: Exception | None,
-        attempt: int,
-        max_retries: int | None = None,
+        self, resp: Response | None, exc: Exception | None, attempt: int
     ) -> bool:
         """Determine if a request should be retried."""
-        limit = max_retries if max_retries is not None else self.retry.max_retries
-        if attempt >= limit:
+        if attempt >= self.retry.max_retries:
             return False
         if exc is not None:
             return True  # network/timeout/etc.
@@ -183,7 +178,10 @@ class RequestManager:
             try:
                 self._apply_rate_limit(url)
                 resp = self._session.request(method, url, timeout=timeout, **req_kwargs)
-                if not self._should_retry(resp, None, attempt, max_retries=max_retries):
+                should_retry = not (max_retries is not None and attempt >= max_retries) and self._should_retry(
+                    resp, None, attempt
+                )
+                if not should_retry:
                     if resp.status_code >= 400:
                         raise HttpError(
                             f"HTTP {resp.status_code} for {url}",
@@ -193,7 +191,10 @@ class RequestManager:
                     return resp
                 last_resp = resp
             except Exception as e:
-                if not self._should_retry(None, e, attempt, max_retries=max_retries):
+                should_retry = not (max_retries is not None and attempt >= max_retries) and self._should_retry(
+                    None, e, attempt
+                )
+                if not should_retry:
                     if isinstance(e, HttpError):
                         raise e
                     raise HttpError(f"HTTP error for {url}: {e}")
